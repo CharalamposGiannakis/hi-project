@@ -34,7 +34,7 @@ let baseUrl = '';
 
 beforeAll(async () => {
   backend = await startBackend({
-    NEBULA_API_KEY: 'integration-test-key', NEBULA_MODEL: 'integration-test-model',
+    HI_LLM_PROVIDER: 'nebula', NEBULA_API_KEY: 'integration-test-key', NEBULA_MODEL: 'integration-test-model',
   }, 'frontend.integration.nebula_stub:app');
   baseUrl = backend.url;
 }, 60_000);
@@ -207,7 +207,8 @@ describe('Svelte → FastAPI → RDF → SHACL', () => {
     const interpreted = interpretationDocument();
     expect(interpreted.source_description).toEqual(before.source_description);
     expect(interpreted.interpretation).toMatchObject({
-      status: 'complete', model: 'integration-test-model', prompt_version: expect.stringMatching(/\S/),
+      status: 'complete', provider: 'nebula', model: 'integration-test-model',
+      reported_model: 'integration-test-model', prompt_version: expect.stringMatching(/\S/),
       source_description: before.source_description,
       generated_scenario: { use_case: legacyExample.use_case, agents: legacyExample.agents },
     });

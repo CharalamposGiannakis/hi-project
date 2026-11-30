@@ -183,6 +183,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if any(not baseline[2]["total_content_tokens"] <= target <= MAX_TARGET for target in args.targets):
         parser.error(f"Each target must be between {baseline[2]['total_content_tokens']} and {MAX_TARGET} tokens.")
+    try:
+        if nebula._selected_provider() != "nebula":
+            parser.exit(2, "Set HI_LLM_PROVIDER=nebula to run the Nebula-only live probes.\n")
+    except nebula.NebulaError as error:
+        parser.exit(2, f"{error}\n")
     api_key, model = nebula._settings()
     if not api_key:
         parser.exit(2, "Set NEBULA_API_KEY in the process environment or .env.nebula to run live probes.\n")
@@ -193,12 +198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     for description, markers, probe in chain((baseline, app_limit), controlled_probes):
         metadata = {}
         try:
-            _, result = nebula.request_interpretation(description, observe=metadata.update)
+            inference = nebula.request_interpretation(description, observe=metadata.update)
         except nebula.NebulaError as error:
             retrieval = None
             error_status = error.status_code
         else:
-            retrieval = _retrieval(result, markers)
+            retrieval = _retrieval(inference.output, markers)
             error_status = None
         _print_record({
             "kind": "live_probe", "seed": args.seed, **probe,

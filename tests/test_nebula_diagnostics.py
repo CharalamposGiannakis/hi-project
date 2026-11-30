@@ -2,6 +2,8 @@ import json
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from hi_scenario import nebula, nebula_diagnostics as diagnostics
 from hi_scenario.interpretation import InterpretationRequest, MAX_DESCRIPTION_LENGTH
 
@@ -54,6 +56,7 @@ def test_offline_cli_counts_components_without_reading_nebula_settings(monkeypat
 
 def test_live_cli_reports_exact_retrieval_without_disclosing_description_or_output(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "tiktoken", SimpleNamespace(get_encoding=lambda _: CharacterEncoding()))
+    monkeypatch.setenv("HI_LLM_PROVIDER", "nebula")
     monkeypatch.setattr(nebula, "_settings", lambda: ("sensitive-key", nebula.DEFAULT_MODEL))
     _, markers, _ = diagnostics._probe(CharacterEncoding(), 500, None, diagnostics.DEFAULT_SEED)
     first, middle, last = markers.values()
@@ -64,14 +67,14 @@ def test_live_cli_reports_exact_retrieval_without_disclosing_description_or_outp
         submitted_lengths.append(sum(map(len, description.values())))
         assert all(name in str(description) for name in markers.values())
         observe({"http_status": 200, "finish_reason": "stop"})
-        return nebula.DEFAULT_MODEL, {
+        return nebula.InferenceResult("nebula", nebula.DEFAULT_MODEL, {
             "scenario": {"agents": [
                 {"name": first, "kind": "human"},
                 {"name": middle.lower(), "kind": "human"},
                 {"name": last, "kind": "artificial"},
             ]},
             "diagnostics": ["sensitive-output"],
-        }
+        })
 
     monkeypatch.setattr(nebula, "request_interpretation", interpret)
     assert diagnostics.main(["--live", "--targets"]) == 0
@@ -90,6 +93,7 @@ def test_live_cli_reports_exact_retrieval_without_disclosing_description_or_outp
 
 def test_live_cli_stops_after_an_inaccessible_baseline(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "tiktoken", SimpleNamespace(get_encoding=lambda _: CharacterEncoding()))
+    monkeypatch.setenv("HI_LLM_PROVIDER", "nebula")
     monkeypatch.setattr(nebula, "_settings", lambda: ("sensitive-key", nebula.DEFAULT_MODEL))
 
     def interpret(_description, *, observe):
@@ -104,3 +108,18 @@ def test_live_cli_stops_after_an_inaccessible_baseline(monkeypatch, capsys):
     assert short["case"] == "short_baseline"
     assert short["retrieved"] is None
     assert short["metadata"]["http_status"] == 404
+
+
+def test_nebula_live_cli_declines_openai_selection(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "tiktoken", SimpleNamespace(get_encoding=lambda _: CharacterEncoding()))
+    monkeypatch.setenv("HI_LLM_PROVIDER", "openai")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Nebula live diagnostics must never submit a request to OpenAI")
+
+    monkeypatch.setattr(nebula, "request_interpretation", unexpected)
+    with pytest.raises(SystemExit) as error:
+        diagnostics.main(["--live", "--targets"])
+
+    assert error.value.code == 2
+    assert "Nebula-only live probes" in capsys.readouterr().err

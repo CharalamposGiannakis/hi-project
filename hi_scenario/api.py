@@ -142,12 +142,15 @@ def submit_feedback(submission: feedback.FeedbackSubmission) -> feedback.Feedbac
     responses={422: {"model": SubmissionError}, 502: {"model": SubmissionError},
                503: {"model": SubmissionError}, 504: {"model": SubmissionError}, 500: {"model": SubmissionError}},
     summary="Propose a scenario from a natural-language description",
-    description="Sends the description to Nebula and returns an editable candidate and interpretation diagnostics.",
+    description="Sends the description to the configured provider and returns a candidate, diagnostics, and provenance.",
 )
 def interpret_scenario(request: InterpretationRequest) -> InterpretationResult | JSONResponse:
     try:
-        model, output = nebula.request_interpretation(request.description)
-        return assemble_interpretation(output, model, nebula.PROMPT_VERSION, prompt_sha256=nebula.system_prompt_sha256())
+        inference = nebula.request_interpretation(request.description)
+        return assemble_interpretation(
+            inference.output, inference.model, nebula.PROMPT_VERSION, prompt_sha256=nebula.system_prompt_sha256(),
+            provider=inference.provider, reported_model=inference.reported_model,
+        )
     except nebula.NebulaError as exc:
         code = "interpretation_unavailable" if exc.status_code == 503 else "interpretation_failed"
         return _error(exc.status_code, SubmissionError(code=code, message=str(exc)))

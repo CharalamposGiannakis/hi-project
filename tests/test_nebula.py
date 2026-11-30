@@ -11,6 +11,8 @@ from hi_scenario.vocabulary import export_vocabulary
 
 
 KEY = "test-nebula-credential"
+OPENAI_KEY = "test-openai-credential"
+OPENAI_MODEL = "gpt-5.4-mini"
 DESCRIPTION = {
     "full_description": "  A human and AI work together.\nTask types are undecided.  ",
     "use_case": "Research collaboration",
@@ -23,6 +25,7 @@ def stub_nebula(monkeypatch, tmp_path):
     """Exercise the real HTTP client request and response handling without using the network."""
     client = httpx.Client
     monkeypatch.setattr(nebula, "_LOCAL_CONFIG", tmp_path / ".env.nebula")
+    monkeypatch.delenv("HI_LLM_PROVIDER", raising=False)
     monkeypatch.setenv("NEBULA_API_KEY", KEY)
     monkeypatch.delenv("NEBULA_MODEL", raising=False)
 
@@ -48,11 +51,13 @@ def completion(content, finish_reason="stop"):
     }]})
 
 
-def test_request_includes_exact_answers_canonical_schema_and_all_hint_concepts(stub_nebula):
+def test_request_includes_exact_answers_canonical_schema_and_all_hint_concepts(stub_nebula, monkeypatch):
     result = {"scenario": {"tasks": []}, "diagnostics": []}
     requests = stub_nebula(lambda _: completion(json.dumps(result)))
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    monkeypatch.setenv("OPENAI_MODEL", OPENAI_MODEL)
 
-    assert nebula.request_interpretation(DESCRIPTION) == ("FAST.gpt-oss:120b", result)
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", "FAST.gpt-oss:120b", result)
     (request,) = requests
     assert request.method == "POST"
     assert str(request.url) == "https://nebula.cs.vu.nl/api/chat/completions"
@@ -91,7 +96,9 @@ def test_request_includes_exact_answers_canonical_schema_and_all_hint_concepts(s
 def test_configured_model_and_fenced_json(stub_nebula, monkeypatch):
     monkeypatch.setenv("NEBULA_MODEL", "custom-model")
     requests = stub_nebula(lambda _: completion('```json\n{"scenario": null, "diagnostics": []}\n```'))
-    assert nebula.request_interpretation(DESCRIPTION) == ("custom-model", {"scenario": None, "diagnostics": []})
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult(
+        "nebula", "custom-model", {"scenario": None, "diagnostics": []},
+    )
     assert json.loads(requests[0].content)["model"] == "custom-model"
 
 
@@ -113,9 +120,12 @@ def test_observer_receives_only_inference_metadata(stub_nebula):
     }))
 
     events = []
-    assert nebula.request_interpretation(DESCRIPTION, observe=events.append) == (nebula.DEFAULT_MODEL, result)
+    assert nebula.request_interpretation(DESCRIPTION, observe=events.append) == nebula.InferenceResult(
+        "nebula", nebula.DEFAULT_MODEL, result, "deployed-model:8b",
+    )
     (event,) = events
     assert event == {
+        "provider": "nebula",
         "requested_model": nebula.DEFAULT_MODEL, "reported_model": "deployed-model:8b",
         "prompt_version": nebula.PROMPT_VERSION, "prompt_sha256": nebula.system_prompt_sha256(),
         "system_utf8_bytes": len(nebula._system_prompt().encode("utf-8")),
@@ -128,6 +138,82 @@ def test_observer_receives_only_inference_metadata(stub_nebula):
                   "completion_tokens_details": {"reasoning_tokens": 63}},
     }
     assert event["elapsed_ms"] >= 0
+
+
+def test_openai_reuses_exact_prompt_parser_and_observer(stub_nebula, monkeypatch):
+    monkeypatch.setenv("HI_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    monkeypatch.setenv("OPENAI_MODEL", OPENAI_MODEL)
+    reported_model = "gpt-5.4-mini-2026-03-17"
+    raw = {"scenario": {"agents": [{"name": "Mira", "kind": "human"}]}, "diagnostics": []}
+    usage = {"prompt_tokens": 10400, "completion_tokens_details": {"reasoning_tokens": 63}}
+    requests = stub_nebula(lambda _: httpx.Response(200, json={
+        "model": reported_model, "usage": usage, "choices": [{
+            "finish_reason": "stop", "message": {"content": f"```json\n{json.dumps(raw)}\n```"},
+        }],
+    }))
+
+    events = []
+    assert nebula.request_interpretation(DESCRIPTION, observe=events.append) == nebula.InferenceResult(
+        "openai", OPENAI_MODEL, raw, reported_model,
+    )
+    (request,) = requests
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+    assert request.headers["Authorization"] == f"Bearer {OPENAI_KEY}"
+    assert json.loads(request.content) == {
+        "model": OPENAI_MODEL, "store": False, "messages": [
+            {"role": "developer", "content": nebula._system_prompt()},
+            {"role": "user", "content": json.dumps(DESCRIPTION, ensure_ascii=False)},
+        ],
+    }
+    assert nebula.PROMPT_VERSION == "1a.2-v9"
+    (event,) = events
+    assert event["provider"] == "openai"
+    assert event["requested_model"] == OPENAI_MODEL and event["reported_model"] == reported_model
+    assert event["finish_reason"] == "stop" and event["usage"] == usage
+    assert event["prompt_sha256"] == nebula.system_prompt_sha256()
+    assert all(secret not in json.dumps(event) for secret in (KEY, OPENAI_KEY))
+
+
+@pytest.mark.parametrize(("provider", "key", "model"), [
+    ("openai", "", OPENAI_MODEL),
+    ("openai", OPENAI_KEY, ""),
+    ("openai", OPENAI_KEY, OPENAI_KEY),
+    ("unknown", OPENAI_KEY, OPENAI_MODEL),
+])
+def test_invalid_provider_configuration_sends_no_request(stub_nebula, monkeypatch, provider, key, model):
+    monkeypatch.setenv("HI_LLM_PROVIDER", provider)
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setenv("OPENAI_MODEL", model)
+    requests = stub_nebula(lambda _: pytest.fail("Invalid configuration must not send a request"))
+
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_interpretation(DESCRIPTION)
+
+    assert error.value.status_code == 503
+    assert OPENAI_KEY not in str(error.value)
+    assert requests == []
+
+
+def test_openai_error_is_safe_and_does_not_fall_back(stub_nebula, monkeypatch):
+    monkeypatch.setenv("HI_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    monkeypatch.setenv("OPENAI_MODEL", OPENAI_MODEL)
+    requests = stub_nebula(lambda _: httpx.Response(429, json={
+        "error": {"code": "rate_limit_exceeded", "message": f"Private provider detail {OPENAI_KEY}"},
+    }))
+
+    events = []
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
+
+    assert error.value.status_code == 502 and "OpenAI" in str(error.value)
+    (request,) = requests
+    assert str(request.url) == nebula.OPENAI_ENDPOINT
+    (event,) = events
+    assert event["provider"] == "openai" and event["provider_error"] == "rate_limit_exceeded"
+    assert OPENAI_KEY not in str(error.value) + json.dumps(event)
 
 
 def test_observer_keeps_safe_status_when_provider_fails(stub_nebula):
@@ -159,7 +245,7 @@ def test_local_file_supplies_unset_settings_without_changing_the_environment(stu
     monkeypatch.delenv("UNRELATED_SETTING", raising=False)
     requests = stub_nebula(lambda _: completion("{}"))
 
-    assert nebula.request_interpretation(DESCRIPTION) == ("local-model", {})
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", "local-model", {})
     assert requests[0].headers["Authorization"] == f"Bearer {KEY}"
     assert "NEBULA_API_KEY" not in os.environ
     assert "NEBULA_MODEL" not in os.environ
@@ -176,15 +262,15 @@ def test_each_explicit_environment_value_has_priority_over_the_file(stub_nebula,
     nebula._LOCAL_CONFIG.write_text("NEBULA_API_KEY=file-key\nNEBULA_MODEL=file-model\n", encoding="utf-8")
     requests = stub_nebula(lambda _: completion("{}"))
 
-    assert nebula.request_interpretation(DESCRIPTION) == ("file-model", {})
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", "file-model", {})
     assert requests[0].headers["Authorization"] == f"Bearer {KEY}"
     monkeypatch.delenv("NEBULA_API_KEY")
     monkeypatch.setenv("NEBULA_MODEL", "model-from-env")
-    assert nebula.request_interpretation(DESCRIPTION) == ("model-from-env", {})
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", "model-from-env", {})
     assert requests[1].headers["Authorization"] == "Bearer file-key"
 
     monkeypatch.setenv("NEBULA_MODEL", "")
-    assert nebula.request_interpretation(DESCRIPTION) == (nebula.DEFAULT_MODEL, {})
+    assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", nebula.DEFAULT_MODEL, {})
     monkeypatch.setenv("NEBULA_API_KEY", "")
     with pytest.raises(nebula.NebulaError) as error:
         nebula.request_interpretation(DESCRIPTION)

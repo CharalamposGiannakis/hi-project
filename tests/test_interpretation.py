@@ -30,7 +30,7 @@ def test_keeps_all_approved_example_facts_and_references(index):
     example = scenario_example(index)
     result = proposal(example)
     assert result.interpretation.model_dump() == {
-        "status": "complete", "model": "test-model", "prompt_version": "test-version",
+        "status": "complete", "provider": "nebula", "model": "test-model", "prompt_version": "test-version",
         "prompt_sha256": "0" * 64, "diagnostics": [],
     }
     assert result.scenario["id"] != example["id"]
@@ -200,7 +200,8 @@ def test_invalid_description_never_reaches_provider(description, monkeypatch):
     assert "description" in response.json()["message"]
 
 
-def test_api_keeps_interpretation_separate_from_explicit_rdf_validation(monkeypatch):
+@pytest.mark.parametrize("provider,reported_model", [("nebula", None), ("openai", "test-model-snapshot")])
+def test_api_keeps_provenance_and_leaves_rdf_validation_explicit(monkeypatch, provider, reported_model):
     answers = {
         "full_description": "  A human and a machine work together.\n",
         "use_case": "Research collaboration",
@@ -210,7 +211,10 @@ def test_api_keeps_interpretation_separate_from_explicit_rdf_validation(monkeypa
 
     def generate(description):
         assert description == answers
-        return "test-model", {"scenario": example, "diagnostics": []}
+        return nebula.InferenceResult(
+            provider=provider, model="test-model", reported_model=reported_model,
+            output={"scenario": example, "diagnostics": []},
+        )
 
     def unexpected(_scenario):
         pytest.fail("Interpretation must not generate RDF")
@@ -224,7 +228,12 @@ def test_api_keeps_interpretation_separate_from_explicit_rdf_validation(monkeypa
         result = response.json()
         assert result["interpretation"]["prompt_version"] == nebula.PROMPT_VERSION
         assert result["interpretation"]["prompt_sha256"] == nebula.system_prompt_sha256()
+        assert result["interpretation"]["provider"] == provider
         assert result["interpretation"]["model"] == "test-model"
+        if reported_model is None:
+            assert "reported_model" not in result["interpretation"]
+        else:
+            assert result["interpretation"]["reported_model"] == reported_model
         assert client.post("/scenarios/preview", json=result["scenario"]).status_code == 200
         assert client.post("/scenarios/preview", json=result).status_code == 422
 
