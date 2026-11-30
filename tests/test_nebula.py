@@ -95,6 +95,57 @@ def test_configured_model_and_fenced_json(stub_nebula, monkeypatch):
     assert json.loads(requests[0].content)["model"] == "custom-model"
 
 
+def test_observer_receives_only_inference_metadata(stub_nebula):
+    result = {"scenario": {"use_case": {"name": "Private model output"}}, "diagnostics": []}
+    stub_nebula(lambda _: httpx.Response(200, headers={
+        "X-Request-ID": "req_0123456789", "X-Debug": KEY,
+    }, json={
+        "id": "chatcmpl_0123456789",
+        "model": "deployed-model:8b",
+        "usage": {
+            "prompt_tokens": 10400, "completion_tokens": 127, "total_tokens": 10527,
+            "prompt_tokens_details": {"cached_tokens": 512, "debug": KEY},
+            "completion_tokens_details": {"reasoning_tokens": 63, "cached_tokens": -1},
+        },
+        "choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(result), "reasoning": f"Private reasoning {KEY}",
+        }}],
+    }))
+
+    events = []
+    assert nebula.request_interpretation(DESCRIPTION, observe=events.append) == (nebula.DEFAULT_MODEL, result)
+    (event,) = events
+    assert event == {
+        "requested_model": nebula.DEFAULT_MODEL, "reported_model": "deployed-model:8b",
+        "prompt_version": nebula.PROMPT_VERSION, "prompt_sha256": nebula.system_prompt_sha256(),
+        "system_utf8_bytes": len(nebula._system_prompt().encode("utf-8")),
+        "user_utf8_bytes": len(json.dumps(DESCRIPTION, ensure_ascii=False).encode("utf-8")),
+        "elapsed_ms": event["elapsed_ms"], "http_status": 200, "response_media_type": "application/json",
+        "completion_id": "chatcmpl_0123456789", "request_id": "req_0123456789", "finish_reason": "stop",
+        "provider_error": None, "reasoning_present": True, "refusal_present": False,
+        "usage": {"prompt_tokens": 10400, "completion_tokens": 127, "total_tokens": 10527,
+                  "prompt_tokens_details": {"cached_tokens": 512},
+                  "completion_tokens_details": {"reasoning_tokens": 63}},
+    }
+    assert event["elapsed_ms"] >= 0
+
+
+def test_observer_keeps_safe_status_when_provider_fails(stub_nebula):
+    stub_nebula(lambda _: httpx.Response(400, headers={"X-Request-ID": "req_" + KEY}, json={
+        "model": KEY, "error": {"code": "context_length_exceeded", "message": f"Private error {KEY}"},
+    }))
+    events = []
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
+
+    assert error.value.status_code == 502
+    (event,) = events
+    assert event["http_status"] == 400
+    assert event["provider_error"] == "context_length_exceeded"
+    assert event["reported_model"] is None and event["request_id"] is None
+    assert KEY not in json.dumps(event)
+
+
 def test_local_file_supplies_unset_settings_without_changing_the_environment(stub_nebula, monkeypatch):
     monkeypatch.delenv("NEBULA_API_KEY")
     config = (
@@ -184,10 +235,14 @@ def test_provider_transport_failure_has_a_safe_message(stub_nebula, failure, sta
         raise failure(f"Provider debug output with {KEY}")
 
     stub_nebula(fail)
+    events = []
     with pytest.raises(nebula.NebulaError) as error:
-        nebula.request_interpretation(DESCRIPTION)
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
     assert error.value.status_code == status
     assert KEY not in str(error.value)
+    (event,) = events
+    assert event["transport_error"] == ("timeout" if status == 504 else "connection_error")
+    assert KEY not in json.dumps(event)
 
 
 @pytest.mark.parametrize("response", [

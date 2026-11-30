@@ -3,9 +3,11 @@
 import json
 import os
 import re
+from collections.abc import Callable
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from typing import NoReturn
 
 import httpx
@@ -21,6 +23,16 @@ TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 _LOCAL_CONFIG = Path(__file__).resolve().parents[1] / ".env.nebula"
 _CONFIG_LINE = re.compile(
     r"""(?:export\s+)?(NEBULA_API_KEY|NEBULA_MODEL)\s*=\s*('[^']*'|"[^"]*"|[^\s'"#][^\s'"]*)?\s*(?:#.*)?"""
+)
+_MODEL_ID = re.compile(r"[\w][\w./:-]{0,127}", re.ASCII)
+_REQUEST_ID = re.compile(
+    r"(?:chatcmpl[-_]|req[-_]|request[-_])[A-Za-z0-9_-]{1,96}|[a-fA-F0-9]{16,64}|"
+    r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+)
+_FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "function_call", "error", "abort")
+_PROVIDER_ERRORS = (
+    "context_length_exceeded", "max_context_length_exceeded", "model_not_found",
+    "invalid_request_error", "invalid_api_key", "rate_limit_exceeded", "server_error",
 )
 
 
@@ -197,20 +209,100 @@ def _reject_non_json_constant(constant: str) -> NoReturn:
     raise ValueError(f"Invalid JSON constant: {constant}")
 
 
-def request_interpretation(description: dict[str, str]) -> tuple[str, object]:
-    """Return the requested model identifier and its decoded, unvalidated JSON value."""
-    api_key, model = _settings()
-    if not api_key:
-        raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.")
-    payload = {"model": model, "temperature": 0, "messages": [
+def _payload(model: str, description: dict[str, str]) -> dict:
+    return {"model": model, "temperature": 0, "messages": [
         {"role": "system", "content": _system_prompt()},
         {"role": "user", "content": json.dumps(description, ensure_ascii=False)},
     ]}
 
+
+def _object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _counts(source: dict, *names: str) -> dict:
+    return {name: source[name] for name in names if type(source.get(name)) is int and source[name] >= 0}
+
+
+def _identifier(value: object, pattern: re.Pattern, api_key: str) -> str | None:
+    if isinstance(value, str) and pattern.fullmatch(value) and (not api_key or api_key not in value):
+        return value
+    return None
+
+
+def _response_metadata(response: httpx.Response, api_key: str) -> dict:
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type not in ("application/json", "application/problem+json", "text/html", "text/plain"):
+        media_type = None
+    try:
+        body = _object(response.json())
+    except (ValueError, RecursionError):
+        body = {}
+    choices = body.get("choices")
+    choice = _object(choices[0]) if isinstance(choices, list) and choices else {}
+    message = _object(choice.get("message"))
+    finish = choice.get("finish_reason")
+    error = _object(body.get("error"))
+    usage = _object(body.get("usage"))
+    counts = _counts(usage, "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_tokens",
+                     "cache_read_input_tokens", "cache_creation_input_tokens")
+    for field in ("prompt_tokens_details", "completion_tokens_details"):
+        details = _counts(_object(usage.get(field)), "cached_tokens", "reasoning_tokens",
+                          "cache_read_input_tokens", "cache_creation_input_tokens")
+        if details:
+            counts[field] = details
+
+    return {
+        "http_status": response.status_code,
+        "response_media_type": media_type,
+        "reported_model": _identifier(body.get("model"), _MODEL_ID, api_key),
+        "completion_id": _identifier(body.get("id"), _REQUEST_ID, api_key),
+        "request_id": _identifier(response.headers.get("x-request-id"), _REQUEST_ID, api_key),
+        "finish_reason": finish if finish is None or finish in _FINISH_REASONS else "other",
+        "provider_error": next((error[field] for field in ("code", "type")
+                                if error.get(field) in _PROVIDER_ERRORS), None),
+        "usage": counts,
+        "reasoning_present": any(bool(message.get(field)) for field in ("reasoning", "reasoning_content", "reasoning_details")),
+        "refusal_present": bool(message.get("refusal")),
+    }
+
+
+def _post_chat(api_key: str, payload: dict, *, observe: Callable[[dict], None] | None = None) -> httpx.Response:
+    if observe is not None:
+        system, user = (message["content"] for message in payload["messages"])
+        system_bytes = system.encode("utf-8")
+        metadata = {
+            "requested_model": _identifier(payload["model"], _MODEL_ID, api_key),
+            "prompt_version": PROMPT_VERSION if system == _system_prompt() else None,
+            "prompt_sha256": sha256(system_bytes).hexdigest(),
+            "system_utf8_bytes": len(system_bytes),
+            "user_utf8_bytes": len(user.encode("utf-8")),
+        }
+        start = perf_counter()
     try:
         with httpx.Client(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
             response = client.post(ENDPOINT, headers={"Authorization": f"Bearer {api_key}"}, json=payload)
-            response.raise_for_status()
+    except httpx.RequestError as exc:
+        if observe is not None:
+            failure = "timeout" if isinstance(exc, httpx.TimeoutException) else "connection_error"
+            observe({**metadata, "elapsed_ms": round((perf_counter() - start) * 1000), "transport_error": failure})
+        raise
+    if observe is not None:
+        elapsed_ms = round((perf_counter() - start) * 1000)
+        observe({**metadata, "elapsed_ms": elapsed_ms, **_response_metadata(response, api_key)})
+    return response
+
+
+def request_interpretation(
+    description: dict[str, str], *, observe: Callable[[dict], None] | None = None,
+) -> tuple[str, object]:
+    """Return the requested model and decoded JSON. Optionally collect content-free inference metadata."""
+    api_key, model = _settings()
+    if not api_key:
+        raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.")
+    try:
+        response = _post_chat(api_key, _payload(model, description), observe=observe)
+        response.raise_for_status()
     except httpx.TimeoutException:
         raise NebulaError(504, "Nebula took too long to complete the interpretation. Try again.") from None
     except httpx.HTTPStatusError as exc:

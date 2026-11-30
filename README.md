@@ -35,7 +35,7 @@ Each scenario has one use case, an implicit HI team, one goal, at least one task
 Entity identities are application-assigned and scenario-scoped; shared names, types, roles, or HINT concepts do not merge individuals. JSON import/export preserves the representation. See [semantic reconciliation](docs/semantic-reconciliation.md) for model assumptions, literal handling, and source coverage.
 
 - **Validation has limits.** HINT categories and references are checked by Python; passing the existing SHACL shapes does not establish full ontology completeness or research correctness. Some canonical examples retain documented omissions or provisional alignments awaiting Ilaria's confirmation.
-- **Interpretations need review.** Nebula can miss, misclassify, or introduce facts. Use the source description, proposal, and findings to check the result. The full description is sent to Nebula when you request interpretation. Submit only content authorized for that service. [VU Nebula](https://rdm.vu.nl/tools/nebula/index.html)
+- **Interpretations need review.** Nebula can miss, misclassify, or introduce facts. Use the source description, proposal, and findings to check the result. The backend submits the complete accepted description to Nebula. Submit only content authorized for that service. [VU Nebula](https://rdm.vu.nl/tools/nebula/index.html)
 - **Explorer coverage.** All twelve original questions are listed. CQ1 lists team members and roles. CQ2 derives team coverage of recorded requirements. CQ5 follows execution-linked interactions. CQ6 follows methods to recorded executions, tasks, and goals. CQ7 follows evaluation and experiment metrics to assessed task executions, keeping metric sources distinct. CQ8 retrieves goal-linked experiments, metrics, and hypotheses. CQ9 shows contextual constraints and recorded influence links. CQ10 finds constraints shared by at least two distinct use-case identities and shows associated team members. CQ11 lists contextual phenomena. CQ3, CQ4, and CQ12 display **Scientific review pending** with an explanation. Capability coverage, contextual association, and a recorded method do not establish performance, causation, or effectiveness.
 - **Provisional session scenarios.** Explicitly added Builder snapshots and validated JSON uploads stay in browser memory through navigation. Reloading or closing the app clears them. Each entry is an independent snapshot, so later Builder edits preserve previously added content. Every selected entry is revalidated and staged in the query transaction, which is rolled back. Duplicate scenario IDs retain their canonical identities and receive separate source and graph identifiers. CQ10 determines distinctness by use-case identifiers without comparing scenario content. Copies retaining the same use-case identifier cannot satisfy its distinctness condition. Different identifiers may represent identical scientific content.
 - **Generated goal and influence links.** The canonical RDF generator assigns `towardsGoal` links to executions and adds `hasInfluenceOn` when a scenario contains a context. CQ6 and CQ9 expose these application representation conventions. Independent scientific evidence is required to establish that a method achieves a goal or that a context influences a team.
@@ -112,6 +112,18 @@ $env:HI_NEBULA_LIVE = '1'
 .\.venv\Scripts\python -m pytest tests/test_nebula_live.py -q -s
 Remove-Item Env:HI_NEBULA_LIVE
 ```
+
+Use these commands from the repository root to measure the current prompt with the GPT-OSS tokenizer and opt in to live length probes.
+
+```powershell
+.\.venv\Scripts\python -m pip install tiktoken==0.12.0
+.\.venv\Scripts\python -m hi_scenario.nebula_diagnostics
+.\.venv\Scripts\python -m hi_scenario.nebula_diagnostics --live
+```
+
+The measurement reads the tokenizer vocabulary from cache or downloads it on first use. `--live` uses the backend credential to send synthetic descriptions to the interpretation endpoint. It checks exact name recovery near the start, middle, and end of the user message for a short request, a 20,000-character request, and requests of 12,000, 16,000, 24,000, and 30,000 content tokens. Use `--live --targets` for just the first two controls or supply custom token targets up to 30,000. `--seed` reproduces the synthetic text. Local counts exclude provider chat framing. Confirm server-side token handling with Nebula support when needed.
+
+Each JSON line reports sizes, positions, retrieval flags, or allowlisted inference metadata. The CLI emits no request or response text, reasoning text, or credentials. Evaluation code can opt in to the same metadata by passing an `observe` callback to `request_interpretation`.
 
 For isolated live importer verification, from the repository root:
 
