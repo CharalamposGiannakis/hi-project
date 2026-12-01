@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from functools import cache
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -298,25 +299,36 @@ class _DraftRecovery:
 def assemble_interpretation(
     raw: Any, model: str, prompt_version: str, *, prompt_sha256: str,
     provider: Provider = "nebula", reported_model: str | None = None,
+    observe_diagnostics: Callable[[dict], None] | None = None,
 ) -> InterpretationResult:
     diagnostics: list[Diagnostic] = []
     recovery = _DraftRecovery(diagnostics)
+    model_indices: dict[int, int] = {}
+    removed: dict[int, str] = {}
     envelope = raw if isinstance(raw, dict) else {}
     notes = envelope.get("diagnostics")
     if isinstance(notes, list):
-        for note in notes:
+        for index, note in enumerate(notes):
             if (not isinstance(note, dict) or not isinstance(note.get("kind"), str)
                     or note["kind"] not in _MODEL_DIAGNOSTICS or not isinstance(note.get("message"), str)
                     or not note["message"].strip()):
+                if observe_diagnostics is not None:
+                    removed[index] = "unreadable"
                 recovery.add("structural", "scenario", "The model returned an unreadable interpretation diagnostic.")
                 continue
             path = note.get("path") if isinstance(note.get("path"), str) else None
             if note["kind"] == "unsupported_vocabulary" and _reports_approved_term(note, path):
+                if observe_diagnostics is not None:
+                    removed[index] = "approved_vocabulary"
                 continue
             if note["kind"] == "missing_information" and _is_managed_id_path(path):
+                if observe_diagnostics is not None:
+                    removed[index] = "application_managed_id"
                 continue
             diagnostics.append(Diagnostic(kind=note["kind"], message=note["message"].strip()[:1000],
                                           path=path[:150] if path else None))
+            if observe_diagnostics is not None:
+                model_indices[len(diagnostics) - 1] = index
     else:
         recovery.add("structural", "scenario", "The model did not return a list of interpretation diagnostics.")
 
@@ -339,9 +351,38 @@ def assemble_interpretation(
     elif not diagnostics:
         recovery.add("missing_information", "scenario", "The model did not identify a usable candidate from this description.")
 
-    unique = {(note.kind, note.path, note.message): note for note in diagnostics}
+    unique = {_diagnostic_key(note): note for note in diagnostics}
+    if observe_diagnostics is not None:
+        observe_diagnostics(_diagnostic_trace(diagnostics, unique, model_indices, removed))
     return InterpretationResult(scenario=scenario, interpretation=InterpretationFindings(
         status="complete" if scenario is not None and not unique else "incomplete",
         provider=provider, model=model, reported_model=reported_model,
         prompt_version=prompt_version, prompt_sha256=prompt_sha256, diagnostics=list(unique.values()),
     ))
+
+
+def _diagnostic_key(note: Diagnostic) -> tuple[str, str | None, str]:
+    return note.kind, note.path, note.message
+
+
+def _diagnostic_trace(
+    diagnostics: list[Diagnostic], unique: dict, model_indices: dict[int, int], removed: dict[int, str],
+) -> dict:
+    by_key = {key: {"index": index, "source": "backend", "status": "added", "backend_occurrences": 0}
+              for index, key in enumerate(unique)}
+    model = {index: {"index": index, "source": "model", "status": "removed", "reason": reason}
+             for index, reason in removed.items()}
+    for index, note in enumerate(diagnostics):
+        recovered = by_key[_diagnostic_key(note)]
+        if index not in model_indices:
+            recovered["backend_occurrences"] += 1
+            continue
+        raw_index = model_indices[index]
+        original = {"index": raw_index, "source": "model", "recovered_index": recovered["index"]}
+        if "model_index" in recovered:
+            previous = model[recovered["model_index"]]
+            previous.update(status="removed", reason="duplicate")
+        # As in the production deduplication, keep the last equivalent model note.
+        recovered.update(source="model", status="retained", model_index=raw_index)
+        model[raw_index] = {**original, "status": "retained"}
+    return {"model": [model[index] for index in sorted(model)], "recovered": list(by_key.values())}

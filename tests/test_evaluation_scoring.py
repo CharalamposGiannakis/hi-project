@@ -86,14 +86,16 @@ def test_scores_mapping_alternatives_and_separates_missing_entities_from_abstent
     assert {row["key"]: row["outcome"] for row in score["rows"] if row["axis"] == "mappings" and row["key"]} == {
         "roles": "correct_fill", "domain-gap": "correct_abstention", "unknown-role": "correct_abstention",
         "wrong-task-type": "wrong_fill", "omitted-task-type": "avoidable_omission", "goal-review": "review",
-        "missing-context": "review",
+        "missing-context": "blocked",
     }
     assert outcomes(score)["context"] == "omission"
     task_scores = next(row for row in score["summary"] if row["axis"] == "mappings" and row["category"] == "Task")
     assert task_scores == {
         "axis": "mappings", "category": "Task", "reference_items": 2, "scored_reference_items": 2,
-        "review_reference_items": 0, "observation_items": 1,
+        "review_reference_items": 0, "blocked_reference_items": 0, "observation_items": 1,
         "outcomes": {"avoidable_omission": 1, "review": 1, "wrong_fill": 1},
+        "reference_outcomes": {"avoidable_omission": 1, "wrong_fill": 1},
+        "observation_outcomes": {"review": 1},
     }
 
 
@@ -106,7 +108,9 @@ def test_ambiguous_names_and_duplicate_target_ids_do_not_force_link_results():
     candidate = {"goal": {"required_tasks": ["sample"]}, "tasks": [
         {"id": "sample", "name": "Sample stream"}, {"id": "sample", "name": "Different task"},
     ]}
-    assert outcomes(score_stage(candidate, [], annotated)) == {"goal": "match", "expected-task": "match", "edge": "review"}
+    assert outcomes(score_stage(candidate, [], annotated)) == {
+        "goal": "match", "expected-task": "match", "edge": "unresolved_reference",
+    }
     candidate["tasks"][1] = {"id": "other", "name": "SAMPLE STREAM"}
     assert outcomes(score_stage(candidate, [], annotated))["expected-task"] == "review"
     candidate["tasks"][1]["name"] = "Different task"
@@ -137,7 +141,7 @@ def test_diagnostics_detect_duplicates_false_cascading_and_missed_findings():
         {"kind": "technical_validation", "path": "agents.1.roles", "message": "Role is required."},
         {"kind": "structural", "path": "agents", "message": "A different finding needs review."},
     ]
-    score = score_stage(candidate, diagnostics, annotated)
+    score = score_stage(candidate, diagnostics, annotated, stage="recovered")
     assert outcomes(score) == {
         "maria": "match", "role-gap": "expected_detected", "false-id": "false_finding",
         "cascading-role": "cascade", "assignment": "expected_missing", "uncertain": "review",
@@ -155,4 +159,4 @@ def test_unreadable_or_overlapping_diagnostic_annotations_are_unscored():
         assert outcomes(score_stage({}, diagnostics, annotated)) == {"missing-evidence": "review", "specific-evidence": "review"}
     assert outcomes(score_stage({}, [], annotated)) == {"missing-evidence": "expected_missing", "specific-evidence": "expected_missing"}
     diagnostics = [{"kind": "missing_information", "message": f"Missing {location} reading."} for location in ("bank", "bed")]
-    assert outcomes(score_stage({}, diagnostics, annotated)) == {"missing-evidence": "review", "specific-evidence": "expected_missing"}
+    assert outcomes(score_stage({}, diagnostics, annotated)) == {"missing-evidence": "review", "specific-evidence": "review"}

@@ -22,6 +22,8 @@ Key = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Version = Annotated[int, Field(ge=1)]
+Stage = Literal["model", "recovered"]
+STAGES: tuple[Stage, ...] = ("model", "recovered")
 
 
 class EvaluationInput(BaseModel):
@@ -32,6 +34,10 @@ class Annotation(EvaluationInput):
     key: Key
     evidence: Text | None = None
     review: Text | None = None
+    stage: Literal["both", "model", "recovered"] = "both"
+
+    def applies_to(self, stage: Stage) -> bool:
+        return self.stage in ("both", stage)
 
 
 class EntityAnnotation(Annotation):
@@ -55,6 +61,7 @@ class MappingAnnotation(Annotation):
     category: Text
     acceptable: list[list[Text]] = Field(default_factory=list)
     abstention: Literal["missing_information", "unsupported_vocabulary"] | None = None
+    partial: bool = False
 
 
 class DiagnosticAnnotation(Annotation):
@@ -64,6 +71,12 @@ class DiagnosticAnnotation(Annotation):
     message_contains: list[Text] = Field(default_factory=list)
     expected: Literal["expected", "false", "cascade"] = "expected"
     cascade_of: Key | None = None
+
+    @model_validator(mode="after")
+    def default_backend_stage(self) -> Self:
+        if "stage" not in self.model_fields_set and (self.kind == "technical_validation" or self.expected == "cascade"):
+            self.stage = "recovered"
+        return self
 
 
 @cache
@@ -110,13 +123,16 @@ class Reference(EvaluationInput):
                     raise ValueError(f"{item.key} has an empty link selector.")
                 for target in target_keys:
                     _check_link(entities, item, field, target)
-        relationship_slots = {(item.source, item.field, item.target) for item in self.relationships}
-        if len(relationship_slots) != len(self.relationships):
-            raise ValueError("Each relationship should have one annotation.")
+        for stage in STAGES:
+            relationships = [item for item in self.relationships if item.applies_to(stage)]
+            relationship_slots = {(item.source, item.field, item.target) for item in relationships}
+            if len(relationship_slots) != len(relationships):
+                raise ValueError("Each relationship should have one annotation per stage.")
+            mappings = [item for item in self.mappings if item.applies_to(stage)]
+            if len({(item.entity, item.field) for item in mappings}) != len(mappings):
+                raise ValueError("Each semantic slot should have one annotation per stage.")
         for item in self.relationships:
             _check_link(entities, _entity(entities, item.source), item.field, item.target)
-        if len({(item.entity, item.field) for item in self.mappings}) != len(self.mappings):
-            raise ValueError("Each semantic slot should have one annotation with any acceptable alternatives.")
         for item in self.mappings:
             section = _entity(entities, item.entity).section if item.entity is not None else None
             _check_mapping(item, section)
@@ -147,11 +163,13 @@ def _check_mapping(item: MappingAnnotation, section: str | None) -> None:
     path = f"{section}.{item.field}" if section is not None else item.field
     if _category_for_path(path) != item.category or item.field not in _fields(section):
         raise ValueError(f"{path} is not a HINT {item.category} field.")
-    if item.acceptable and item.abstention:
-        raise ValueError(f"{item.key} cannot require both a fill and abstention.")
     if not (item.acceptable or item.abstention or item.review):
         raise ValueError(f"{item.key} needs an acceptable mapping, abstention reason, or review reason.")
     multivalued = _fields(section)[item.field].get("type") == "array"
+    if item.partial and not multivalued:
+        raise ValueError(f"{item.key} can use partial coverage only for a multi-value field.")
+    if item.partial and not item.acceptable:
+        raise ValueError(f"{item.key} needs a known acceptable value set for partial coverage.")
     for choice in item.acceptable:
         if not choice or len(set(choice)) != len(choice) or (not multivalued and len(choice) != 1):
             raise ValueError(f"{item.key} has an invalid acceptable value set.")

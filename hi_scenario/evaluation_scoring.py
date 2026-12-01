@@ -3,14 +3,11 @@
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import get_args
 from unicodedata import normalize
 
-from .evaluation_cases import Reference, _fields
-from .interpretation import DiagnosticKind, _category_for_path, _REFERENCE_FIELDS, _SCHEMA
-
-
-_DIAGNOSTIC_KINDS = get_args(DiagnosticKind)
+from .evaluation_cases import EntityAnnotation, MappingAnnotation, Reference, RelationshipAnnotation, Stage, _terms
+from .evaluation_diagnostics import assess_diagnostics
+from .interpretation import _category_for_path, _REFERENCE_FIELDS, _SCHEMA
 
 
 @dataclass(frozen=True)
@@ -37,6 +34,7 @@ class Alignment:
     candidates: list[Candidate]
     match: Candidate | None = None
     review: str | None = None
+    blocked: str | None = None
 
 
 def _words(value: object) -> tuple[str, ...]:
@@ -66,7 +64,10 @@ def _values(value: object) -> list:
     return [value]
 
 
-def _text_match(candidate: Candidate, entity) -> bool:
+def _text_match(candidate: Candidate, entity: EntityAnnotation) -> bool:
+    if entity.expected and "items" not in _SCHEMA["properties"][entity.section]:
+        # A positive singleton annotation identifies the sole structural slot.
+        return candidate.has_content
     record = candidate.data
     name = _words(record.get("name"))
     return (candidate.has_content
@@ -74,14 +75,14 @@ def _text_match(candidate: Candidate, entity) -> bool:
             and all(_words(value) and _words(record.get(field)) == _words(value) for field, value in entity.identity.items()))
 
 
-def _align(reference: Reference, records: dict, scenario: dict) -> tuple[dict[str, Alignment], dict]:
+def _align(entities: list[EntityAnnotation], records: dict, scenario: dict) -> tuple[dict[str, Alignment], dict]:
     ids = {section: Counter(item.identifier for item in candidates if item.identifier)
            for section, candidates in records.items()}
     alignments = {
         entity.key: Alignment([item for item in records[entity.section] if _text_match(item, entity)], review=entity.review)
-        for entity in reference.entities
+        for entity in entities
     }
-    pending = {entity.key: entity for entity in reference.entities if not entity.review}
+    pending = {entity.key: entity for entity in entities if not entity.review}
     claimed = set()
     # Resolve independent identities first so dependent records can use their stage-local links.
     while pending:
@@ -103,15 +104,21 @@ def _align(reference: Reference, records: dict, scenario: dict) -> tuple[dict[st
             for key, entity in pending.items():
                 alignment = alignments[key]
                 if key not in ready and alignment.candidates:
-                    alignment.review = "A linked identity cannot be resolved uniquely."
+                    alignment.blocked = "A link needed to identify the record is unavailable or unresolved."
                 elif ready.get(key):
                     alignment.review = "More than one entity alignment is possible."
-                elif entity.links and alignment.candidates:
-                    alignment.review = "No candidate can be identified by the annotated links."
                 elif _malformed_section(scenario.get(entity.section), entity.section):
                     alignment.review = "The entity section contains unreadable records."
                 if key in ready and ready[key]:
                     alignment.candidates = ready[key]
+                elif not alignment.review and not alignment.blocked:
+                    alternatives = [candidate for candidate in records[entity.section]
+                                    if candidate.has_content and candidate.path not in claimed]
+                    if alternatives:
+                        alignment.candidates = alternatives
+                        alignment.review = "Unaligned records in this section may refer to this entity."
+                    else:
+                        alignment.candidates = []
             break
         for key, match in matches.items():
             alignments[key].candidates = [match]
@@ -137,19 +144,21 @@ def _row(axis, category, outcome, annotation=None, *, observed=None, reason=None
     }
 
 
-def _entity_rows(reference: Reference, records: dict, alignments: dict) -> list[dict]:
+def _entity_rows(entities: list[EntityAnnotation], records: dict, alignments: dict) -> list[dict]:
     rows = []
     mentioned = set()
-    for entity in reference.entities:
+    for entity in entities:
         alignment = alignments[entity.key]
         mentioned.update(item.path for item in alignment.candidates)
         if alignment.review:
             outcome = "review"
+        elif alignment.blocked:
+            outcome = "blocked"
         elif entity.expected:
             outcome = "match" if alignment.match else "omission"
         else:
             outcome = "unexpected" if alignment.match else "correct_absence"
-        rows.append(_row("entities", entity.section, outcome, entity, reason=alignment.review,
+        rows.append(_row("entities", entity.section, outcome, entity, reason=alignment.review or alignment.blocked,
                          observed=[item.observation() for item in alignment.candidates]))
     rows.extend(_row("entities", item.section, "review", observed=item.observation(),
                      reason="Observed entity has no reference annotation.")
@@ -157,29 +166,59 @@ def _entity_rows(reference: Reference, records: dict, alignments: dict) -> list[
     return rows
 
 
-def _relationship_rows(reference: Reference, records: dict, alignments: dict, ids: dict) -> list[dict]:
+def _relationship_match(values: list, target: Candidate, candidates: list[Candidate], ids: Counter) -> tuple[str, str | None, list]:
+    if target.identifier is not None and ids[target.identifier] == 1 and target.identifier in values:
+        return "present", None, [target.identifier]
+    intended = []
+    ambiguous = False
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            ambiguous = True
+        elif ids[value]:
+            if value == target.identifier:
+                intended.append(value)
+        else:
+            # A label suggests the intended target, but does not act as an ID.
+            words = _words(value)
+            targets = [candidate.path for candidate in candidates
+                       if words and words == _words(candidate.data.get("name"))]
+            if targets == [target.path]:
+                intended.append(value)
+            elif not targets or target.path in targets:
+                ambiguous = True
+    if intended:
+        return "unresolved_reference", "A supplied reference points to this target but does not resolve to a unique ID.", intended
+    if ambiguous:
+        return "review", "A supplied reference could not be resolved or attributed to a target.", []
+    return "absent", None, []
+
+
+def _relationship_rows(
+    relationships: list[RelationshipAnnotation], records: dict, alignments: dict, ids: dict,
+) -> list[dict]:
     rows = []
     annotated = set()
-    for relationship in reference.relationships:
+    for relationship in relationships:
         source = alignments[relationship.source].match
         target = alignments[relationship.target].match
         value = source.data.get(relationship.field) if source else None
-        values = _values(value)
         reason = relationship.review
-        present = False
-        if source and target and target.identifier and ids[target.section][target.identifier] == 1:
-            annotated.add((source.path, relationship.field, target.identifier))
-            present = target.identifier in values
-            if not present and not all(isinstance(item, str) and item.strip() for item in values):
-                reason = reason or "Unreadable references prevent determining whether this relationship was reported."
-        elif not reason:
-            reason = "Both relationship endpoints must be identifiable with a unique target ID."
         if reason:
             outcome = "review"
-        elif relationship.expected:
-            outcome = "match" if present else "omission"
+        elif source is None or target is None:
+            outcome = "blocked"
+            reason = "Both endpoints must align before this relationship can be assessed."
         else:
-            outcome = "unexpected" if present else "correct_absence"
+            relation, reason, accounted_for = _relationship_match(
+                _values(value), target, records[target.section], ids[target.section],
+            )
+            annotated.update((source.path, relationship.field, item) for item in accounted_for)
+            if relation == "present":
+                outcome = "match" if relationship.expected else "unexpected"
+            elif relation == "absent":
+                outcome = "omission" if relationship.expected else "correct_absence"
+            else:
+                outcome = relation
         rows.append(_row("relationships", relationship.field, outcome, relationship, observed=value, reason=reason))
     for section, fields in _REFERENCE_FIELDS.items():
         for source in records[section]:
@@ -190,35 +229,64 @@ def _relationship_rows(reference: Reference, records: dict, alignments: dict, id
                     resolved = isinstance(value, str) and ids.get(target_section, {}).get(value) == 1
                     reason = ("Observed relationship has no reference annotation." if resolved else
                               "Observed relationship does not resolve to a unique target ID.")
-                    rows.append(_row("relationships", field, "review", reason=reason,
+                    outcome = "review" if resolved else "unresolved_reference"
+                    rows.append(_row("relationships", field, outcome, reason=reason,
                                      observed={"path": f"{source.path}.{field}", "value": value}))
     return rows
 
 
-def _mapping_rows(reference: Reference, scenario: dict | None, records: dict, alignments: dict) -> list[dict]:
+def _partial_mapping(mapping: MappingAnnotation, observed: list[str]) -> tuple[str, set[str]]:
+    values = set(observed)
+    alternatives = [set(choice) for choice in mapping.acceptable]
+    satisfied = [choice for choice in alternatives if choice <= values]
+    studied_values = set().union(*(satisfied or alternatives))
+    approved = _terms(mapping.category)
+    outside_category = values - approved
+    unreviewed = (values & approved) - studied_values
+    if outside_category:
+        outcome = "wrong_fill"
+    else:
+        outcome = "correct_fill" if satisfied else "avoidable_omission"
+    return outcome, unreviewed
+
+
+def _mapping_rows(
+    mappings: list[MappingAnnotation], scenario: dict | None, records: dict, alignments: dict, diagnostics,
+) -> list[dict]:
     rows = []
     annotated = set()
-    for mapping in reference.mappings:
+    for mapping in mappings:
         entity = alignments[mapping.entity].match if mapping.entity is not None else None
         owner = entity.data if entity else scenario if mapping.entity is None else None
         value = owner.get(mapping.field) if owner is not None else None
+        owner_path = entity.path if entity else ""
         reason = mapping.review
-        if owner is None:
-            reason = reason or "The record containing this mapping did not align."
-        else:
-            annotated.add((entity.path if entity else "", mapping.field))
+        if owner is not None:
+            annotated.add((owner_path, mapping.field))
         values = _values(value)
         valid = all(isinstance(item, str) and item.strip() for item in values)
+        unreviewed = set()
         if reason:
             outcome = "review"
+        elif owner is None:
+            outcome = "blocked"
+            reason = "The record containing this mapping did not align."
         elif not values:
             outcome = "correct_abstention" if mapping.abstention else "avoidable_omission"
+        elif valid and mapping.partial:
+            outcome, unreviewed = _partial_mapping(mapping, values)
         elif valid and any(set(values) == set(option) for option in mapping.acceptable):
             outcome = "correct_fill"
         else:
             outcome = "wrong_fill"
-        rows.append(_row("mappings", mapping.category, outcome, mapping, observed=value,
-                         reason=reason or mapping.abstention))
+        row = _row("mappings", mapping.category, outcome, mapping, observed=value, reason=reason or mapping.abstention)
+        if outcome == "correct_abstention":
+            row["abstention_reporting"] = diagnostics.abstention(mapping, owner_path)
+        rows.append(row)
+        path = f"{owner_path}.{mapping.field}".lstrip(".")
+        for item in sorted(unreviewed):
+            rows.append(_row("mappings", mapping.category, "review", reason="Additional value in a partially annotated slot.",
+                             observed={"path": path, "value": item, "mapping": mapping.key}))
     owners = [("", scenario or {})]
     owners.extend((item.path, item.data) for candidates in records.values() for item in candidates)
     for path, owner in owners:
@@ -231,98 +299,6 @@ def _mapping_rows(reference: Reference, scenario: dict | None, records: dict, al
     return rows
 
 
-def _path(value: str) -> str:
-    return re.sub(r"\[(\d+)\]", r".\1", value.strip()).removeprefix("scenario.")
-
-
-def _is_leaf_list(path: str) -> bool:
-    parts = [part for part in path.split(".") if not part.isdecimal()]
-    if len(parts) == 1:
-        definition = _fields(None).get(parts[0], {})
-    elif len(parts) == 2 and parts[0] in _SCHEMA["properties"]:
-        try:
-            definition = _fields(parts[0]).get(parts[1], {})
-        except KeyError:
-            return False
-    else:
-        return False
-    array = next((option for option in definition.get("anyOf", []) if option.get("type") == "array"), definition)
-    return array.get("items", {}).get("type") == "string"
-
-
-def _diagnostic_matches(note: dict, annotation, entity: Candidate | None) -> bool:
-    if note["kind"] != annotation.kind or not all(fragment.casefold() in note["message"].casefold()
-                                                  for fragment in annotation.message_contains):
-        return False
-    observed_path = _path(note["path"]) if isinstance(note.get("path"), str) else None
-    if annotation.path is None:
-        return entity is None or (observed_path is not None and
-                                  (observed_path == entity.path or observed_path.startswith(f"{entity.path}.")))
-    expected_path = ".".join(part for part in (entity.path if entity else "", _path(annotation.path)) if part)
-    if observed_path is None:
-        return False
-    suffix = observed_path.removeprefix(f"{expected_path}.")
-    return observed_path == expected_path or (suffix != observed_path and suffix.isdecimal() and _is_leaf_list(expected_path))
-
-
-def _diagnostic_rows(reference: Reference, notes: list | None, alignments: dict) -> list[dict]:
-    rows = []
-    notes_by_signature = {}
-    invalid = False
-    for note in notes or []:
-        if (not isinstance(note, dict) or note.get("kind") not in _DIAGNOSTIC_KINDS
-                or not isinstance(note.get("message"), str) or not note["message"].strip()
-                or (note.get("path") is not None and not isinstance(note["path"], str))):
-            invalid = True
-            rows.append(_row("diagnostics", "unreadable", "review", observed=note,
-                             reason="Observed finding does not have a usable kind, message and path."))
-            continue
-        signature = (note["kind"], _path(note["path"]) if note.get("path") else None, note["message"].strip())
-        if signature in notes_by_signature:
-            rows.append(_row("diagnostics", note["kind"], "duplicate", observed=note,
-                             reason="Repeated finding with the same kind, path and message."))
-        else:
-            notes_by_signature[signature] = note
-    matches = {}
-    reasons = {}
-    for annotation in reference.diagnostics:
-        entity = alignments[annotation.entity].match if annotation.entity is not None else None
-        reason = annotation.review
-        if notes is None:
-            reason = reason or "A diagnostics list is unavailable at this stage."
-        if annotation.entity is not None and entity is None:
-            reason = reason or "The entity for this finding did not align."
-            matches[annotation.key] = []
-        else:
-            matches[annotation.key] = [signature for signature, note in notes_by_signature.items()
-                                       if _diagnostic_matches(note, annotation, entity)]
-        reasons[annotation.key] = reason
-    counts = Counter(signature for matches_for_item in matches.values() for signature in matches_for_item)
-    for annotation in reference.diagnostics:
-        observed = matches[annotation.key]
-        reason = reasons[annotation.key]
-        if not reason and any(counts[signature] > 1 for signature in observed):
-            reason = "A finding matches more than one diagnostic annotation."
-        if not reason and len(observed) > 1:
-            reason = "More than one distinct finding matches this annotation."
-        if not reason and not observed and invalid:
-            reason = "Unreadable findings prevent determining whether this finding was reported."
-        if reason:
-            outcome = "review"
-        elif annotation.expected == "expected":
-            outcome = "expected_detected" if observed else "expected_missing"
-        elif annotation.expected == "false":
-            outcome = "false_finding" if observed else "correct_absence"
-        else:
-            outcome = "cascade" if observed else "correct_absence"
-        rows.append(_row("diagnostics", annotation.kind, outcome, annotation, reason=reason or annotation.cascade_of,
-                         observed=[notes_by_signature[signature] for signature in observed]))
-    rows.extend(_row("diagnostics", note["kind"], "review", observed=note,
-                     reason="Observed finding has no reference annotation.")
-                for signature, note in notes_by_signature.items() if not counts[signature])
-    return rows
-
-
 def _summaries(rows: list[dict]) -> list[dict]:
     groups = defaultdict(list)
     for row in rows:
@@ -330,22 +306,59 @@ def _summaries(rows: list[dict]) -> list[dict]:
     summaries = []
     for (axis, category), group in sorted(groups.items()):
         annotated = [row for row in group if row["key"] is not None]
-        reviewed = sum(row["outcome"] == "review" for row in annotated)
-        summaries.append({
+        reference_counts = Counter(row["outcome"] for row in annotated)
+        observation_counts = Counter(row["outcome"] for row in group if row["key"] is None)
+        reviewed = reference_counts["review"]
+        blocked = reference_counts["blocked"]
+        coverage = {
             "axis": axis, "category": category, "reference_items": len(annotated),
-            "scored_reference_items": len(annotated) - reviewed, "review_reference_items": reviewed,
+            "scored_reference_items": len(annotated) - reviewed - blocked,
+            "review_reference_items": reviewed, "blocked_reference_items": blocked,
             "observation_items": len(group) - len(annotated),
-            "outcomes": dict(sorted(Counter(row["outcome"] for row in group).items())),
-        })
+            "outcomes": dict(sorted((reference_counts + observation_counts).items())),
+            "reference_outcomes": dict(sorted(reference_counts.items())),
+            "observation_outcomes": dict(sorted(observation_counts.items())),
+        }
+        reporting = Counter(row["abstention_reporting"] for row in group if "abstention_reporting" in row)
+        if reporting:
+            coverage["abstention_reporting"] = dict(sorted(reporting.items()))
+        summaries.append(coverage)
     return summaries
 
 
-def score_stage(scenario: dict | None, diagnostics: list | None, reference: Reference) -> dict:
+def _anchors(
+    reference: Reference, stage: Stage, entities: list[EntityAnnotation],
+    relationships: list[RelationshipAnnotation], mappings: list[MappingAnnotation],
+) -> list[EntityAnnotation]:
+    # An unscored entity can still identify a stage-scoped annotation's dependencies.
+    by_key = {item.key: item for item in reference.entities}
+    keys = {item.key for item in entities}
+    keys.update(endpoint for item in relationships for endpoint in (item.source, item.target))
+    keys.update(item.entity for item in mappings if item.entity is not None)
+    keys.update(item.entity for item in reference.diagnostics if item.applies_to(stage) and item.entity is not None)
+    pending = list(keys)
+    while pending:
+        for targets in by_key[pending.pop()].links.values():
+            for key in _values(targets):
+                if key not in keys:
+                    keys.add(key)
+                    pending.append(key)
+    return [item for item in reference.entities if item.key in keys]
+
+
+def score_stage(
+    scenario: dict | None, diagnostics: list | None, reference: Reference,
+    *, stage: Stage = "model", provenance: list[dict] | None = None,
+) -> dict:
     """Score one successful interpretation stage, preserving unscored observations."""
     records = _records(scenario or {})
-    alignments, ids = _align(reference, records, scenario or {})
-    rows = [*_entity_rows(reference, records, alignments),
-            *_relationship_rows(reference, records, alignments, ids),
-            *_mapping_rows(reference, scenario, records, alignments),
-            *_diagnostic_rows(reference, diagnostics, alignments)]
+    entities = [item for item in reference.entities if item.applies_to(stage)]
+    relationships = [item for item in reference.relationships if item.applies_to(stage)]
+    mappings = [item for item in reference.mappings if item.applies_to(stage)]
+    alignments, ids = _align(_anchors(reference, stage, entities, relationships, mappings), records, scenario or {})
+    assessments = assess_diagnostics(scenario, diagnostics, reference, alignments, stage=stage, provenance=provenance)
+    rows = [*_entity_rows(entities, records, alignments),
+            *_relationship_rows(relationships, records, alignments, ids),
+            *_mapping_rows(mappings, scenario, records, alignments, assessments),
+            *assessments.rows]
     return {"rows": rows, "summary": _summaries(rows)}

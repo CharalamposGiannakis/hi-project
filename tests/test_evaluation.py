@@ -44,15 +44,28 @@ def test_bundled_offline_workflow_and_replay_saved_capture(tmp_path, monkeypatch
     assert evaluation.main(["replay", "--output-dir", str(first)]) == 0
     result = _only_attempt(first)
     assert result["source"] == "synthetic_mock"
+    assert result["reference_version"] == 2
     assert result["inference_metadata"] == {}
     before, after = result["stages"].values()
-    assert _outcomes(before)["goal-requires-collection"] == "omission"
+    assert _outcomes(before)["goal-requires-collection"] == "unresolved_reference"
     assert _outcomes(after)["goal-requires-collection"] == "match"
     assert _outcomes(before)["maria-role"] == _outcomes(after)["maria-role"] == "wrong_fill"
     assert _outcomes(before)["use-case-concept"] == _outcomes(after)["use-case-concept"] == "review"
     assert _outcomes(before)["false-transparency-gap"] == "false_finding"
+    assert "goal-validation-cascade" not in _outcomes(before)
     assert _outcomes(after)["goal-validation-cascade"] == "cascade"
     assert result["diagnostic_changes"] == {"added": 5, "removed": 2, "retained": 3}
+    assert {item["reason"] for item in before["diagnostic_provenance"] if item["status"] == "removed"} == {
+        "approved_vocabulary", "duplicate",
+    }
+    assert {(item["source"], item["status"]) for item in after["diagnostic_provenance"]} == {
+        ("model", "retained"), ("backend", "added"),
+    }
+    assert "id" not in before["scenario"]
+    assert before["technical"]["assigned_scenario_id"] == "evaluation-model"
+    assert before["technical"]["error_counts"]["canonical"] == {
+        "cardinality": 2, "missing_required_field": 2, "pattern": 2,
+    }
     saved_capture = first / result["capture"]
     assert _read(saved_capture)["output"] == _read(FIXTURES / "maria-atlas.capture.json")["output"]
 
@@ -68,6 +81,7 @@ def test_bundled_offline_workflow_and_replay_saved_capture(tmp_path, monkeypatch
         rows = list(csv.DictReader(stream))
     assert {row["stage"] for row in rows} == {"model", "recovered"}
     assert any(row["axis"] == "mappings" and row["reference_items"] == "2" for row in rows)
+    assert any(row["scope"] == "abstention_reporting" and row["outcome"] == "reported" for row in rows)
     assert "mappings: 6/7 scored" in (second / "summary.txt").read_text(encoding="utf-8")
     assert "Reports and replay captures saved" in capsys.readouterr().out
 
@@ -200,6 +214,7 @@ def test_capture_binding_rejects_different_source_but_allows_new_reference():
 def test_technical_validation_is_separate_from_semantic_scores():
     case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
     scenario = _read(ROOT / "examples" / "s1.json")
+    del scenario["id"]
     scenario["goal"]["required_tasks"] = [task["id"] for task in scenario["tasks"]]
     raw = {"scenario": scenario, "diagnostics": []}
     capture = Capture(
@@ -207,7 +222,44 @@ def test_technical_validation_is_separate_from_semantic_scores():
         case_id=case.id, case_version=case.version, output=raw,
     )
     evaluated = evaluation.evaluate_capture(case, capture)
+    assert "id" not in evaluated["stages"]["model"]["scenario"]
     for data in evaluated["stages"].values():
         assert data["technical"]["canonical"] == data["technical"]["vocabulary_rdf"] == "valid"
         assert data["technical"]["shacl"] == "conforms"
-        assert _outcomes(data)["maria"] == "omission"
+        assert _outcomes(data)["maria"] == "review"
+
+
+def test_maria_and_atlas_review_variations_separate_uncertainty_and_blocked_assessment():
+    case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
+    capture = load_input(FIXTURES / "maria-atlas.capture.json", Capture)
+    renamed = capture.model_copy(deep=True)
+    renamed.output["scenario"]["agents"][1]["name"] = "Maria Rossi"
+    renamed.output["scenario"]["goal"]["name"] = "Assess environmental conditions"
+    renamed.output["scenario"]["tasks"][0]["name"] = "Collecting field measurements"
+    rows = _outcomes(evaluation.evaluate_capture(case, renamed)["stages"]["model"])
+    assert rows["maria"] == rows["collection"] == "review"
+    assert rows["assessment"] == "match"
+    assert rows["goal-gap"] == "expected_detected"
+
+    missing = capture.model_copy(deep=True)
+    missing.output["scenario"]["tasks"] = []
+    model = evaluation.evaluate_capture(case, missing)["stages"]["model"]
+    rows = _outcomes(model)
+    assert rows["collection"] == "omission"
+    assert rows["collection-concept"] == rows["goal-requires-collection"] == "blocked"
+    links = next(group for group in model["scores"]["summary"] if group["axis"] == "relationships")
+    assert links["reference_items"] == links["blocked_reference_items"] == 1
+    assert links["scored_reference_items"] == 0
+
+
+def test_maria_and_atlas_review_variations_preserve_abstention_coverage():
+    case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
+    capture = load_input(FIXTURES / "maria-atlas.capture.json", Capture).model_copy(deep=True)
+    del capture.output["diagnostics"][0]
+    capture.output["scenario"]["team_constraints"] = ["TransparencyConstraint", "PrivacyConstraint"]
+    model = evaluation.evaluate_capture(case, capture)["stages"]["model"]
+    rows = {row["key"]: row for row in model["scores"]["rows"] if row["key"]}
+    assert rows["transparency"]["outcome"] == "correct_fill"
+    assert rows["domain"]["outcome"] == rows["goal-concept"]["outcome"] == "correct_abstention"
+    assert rows["domain"]["abstention_reporting"] == "silent"
+    assert rows["goal-concept"]["abstention_reporting"] == "reported"

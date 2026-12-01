@@ -6,7 +6,7 @@
     "full_description": "Dr. Maria is an environmental scientist working with Atlas, an AI assistant that advises her on the study. Their team aims to assess local environmental conditions. To achieve that goal, the team must collect field measurements. Maria has been formally assigned to collect the measurements, but she has not carried out the task yet. Atlas makes recommendations, and Maria retains final decision authority over the study. The team must be transparent about how it reaches its decisions."
   },
   "reference": {
-    "version": 1,
+    "version": 2,
     "status": "provisional",
     "entities": [
       {
@@ -107,6 +107,7 @@
         "key": "transparency",
         "field": "team_constraints",
         "category": "Constraint",
+        "partial": true,
         "acceptable": [["TransparencyConstraint"]],
         "evidence": "Transparency is required of the team as a whole."
       }
@@ -156,6 +157,7 @@
       {
         "key": "goal-missing-cascade",
         "kind": "missing_information",
+        "stage": "recovered",
         "entity": "assessment",
         "path": "concept",
         "expected": "cascade",
@@ -165,6 +167,7 @@
       {
         "key": "goal-validation-cascade",
         "kind": "technical_validation",
+        "stage": "recovered",
         "entity": "assessment",
         "path": "concept",
         "expected": "cascade",

@@ -6,18 +6,17 @@ import json
 from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import ValidationError
-
 from . import nebula
-from .evaluation_cases import Capture, EvaluationCase, fingerprint, load_input
+from .evaluation_cases import Capture, EvaluationCase, Stage, STAGES, fingerprint, load_input
 from .evaluation_scoring import score_stage
+from .evaluation_validation import validate_candidate
 from .interpretation import assemble_interpretation
 from .model import Scenario
-from .rdf import ONTOLOGY_DIR, to_rdf
-from .validation import validate_rdf
+from .rdf import ONTOLOGY_DIR
 
 
 _REPOSITORY = Path(__file__).resolve().parents[1]
@@ -26,31 +25,8 @@ _DEFAULT_CASE = _EXAMPLES / "maria-atlas.case.json"
 _DEFAULT_CAPTURE = _EXAMPLES / "maria-atlas.capture.json"
 _DEFAULT_RUNS = _REPOSITORY / ".local" / "interpretation-evaluation"
 _SCENARIO_FIELDS = Scenario.model_fields.keys() - {"id"}
-_STAGES = ("model", "recovered")
 _INFERENCE_COLUMNS = ("provider", "requested_model", "reported_model", "prompt_version", "prompt_sha256", "elapsed_ms")
 _TOKEN_COLUMNS = ("prompt_tokens", "completion_tokens", "total_tokens")
-
-
-def _validate_candidate(candidate: dict | None) -> dict:
-    outcome = {"canonical": "skipped", "vocabulary_rdf": "skipped", "shacl": "skipped"}
-    if candidate is None:
-        return outcome
-    try:
-        scenario = Scenario.model_validate(candidate)
-    except ValidationError as exc:
-        errors = exc.errors(include_url=False, include_context=False, include_input=False)
-        return {**outcome, "canonical": "invalid", "canonical_errors": errors}
-    outcome["canonical"] = "valid"
-    try:
-        graph = to_rdf(scenario)
-    except ValueError as exc:
-        return {**outcome, "vocabulary_rdf": "invalid", "vocabulary_error": str(exc)}
-    outcome["vocabulary_rdf"] = "valid"
-    try:
-        conforms, _, report = validate_rdf(graph)
-    except Exception as exc:
-        return {**outcome, "shacl": "error", "error_type": type(exc).__name__}
-    return {**outcome, "shacl": "conforms" if conforms else "fails", "shacl_report": report}
 
 
 def _model_parts(output: object) -> tuple[str, dict | None, list | None]:
@@ -67,32 +43,21 @@ def _model_parts(output: object) -> tuple[str, dict | None, list | None]:
     return "unreadable", None, diagnostics
 
 
-def _diagnostic_changes(model: list | None, recovered: list[dict]) -> dict[str, int] | None:
-    if model is None:
-        return None
-
-    def counts(diagnostics: list) -> Counter:
-        return Counter(
-            (note.get("kind"), note.get("path"), note["message"].strip())
-            for note in diagnostics
-            if isinstance(note, dict) and isinstance(note.get("kind"), str)
-            and (note.get("path") is None or isinstance(note.get("path"), str))
-            and isinstance(note.get("message"), str) and note["message"].strip()
-        )
-
-    before, after = counts(model), counts(recovered)
-    return {
-        "added": sum((after - before).values()),
-        "removed": sum((before - after).values()),
-        "retained": sum((before & after).values()),
-    }
-
-
 def _check_capture_case(case: EvaluationCase, capture: Capture) -> None:
     if (case.id, case.version) != (capture.case_id, capture.case_version):
         raise ValueError("A capture has no matching selected case ID and version.")
     if capture.case_description_sha256 not in (None, case.description_sha256):
         raise ValueError("A capture's description digest differs from the selected case.")
+
+
+def _stage_report(case: EvaluationCase, stage: Stage, scenario: dict | None, diagnostics: list | None,
+                  provenance: list[dict] | None, *, readable: bool) -> dict:
+    return {
+        "scenario": scenario, "diagnostics": diagnostics, "diagnostic_provenance": provenance,
+        "technical": validate_candidate(scenario, stage=stage),
+        "scores": score_stage(scenario, diagnostics, case.reference, stage=stage, provenance=provenance)
+        if readable else None,
+    }
 
 
 def evaluate_capture(case: EvaluationCase, capture: Capture) -> dict:
@@ -112,12 +77,9 @@ def evaluate_capture(case: EvaluationCase, capture: Capture) -> dict:
     readable = layout != "unreadable"
     result["model_layout"] = layout
     result["status"] = "evaluated" if readable else "unreadable_decoded_output"
-    result["stages"]["model"] = {
-        "scenario": scenario, "diagnostics": diagnostics, "technical": _validate_candidate(scenario),
-        "scores": score_stage(scenario, diagnostics, case.reference) if readable else None,
-    }
     metadata = capture.metadata
     reported_model = metadata.get("reported_model")
+    trace = {}
     try:
         recovered = assemble_interpretation(
             capture.output, metadata.get("requested_model") or "unknown",
@@ -125,19 +87,25 @@ def evaluate_capture(case: EvaluationCase, capture: Capture) -> dict:
             prompt_sha256=metadata.get("prompt_sha256") or "unknown",
             provider="openai" if metadata.get("provider") == "openai" else "nebula",
             reported_model=reported_model if isinstance(reported_model, str) else None,
+            observe_diagnostics=trace.update,
         )
     except Exception as exc:
-        return {**result, "status": "recovery_error", "recovery_error_type": type(exc).__name__}
+        recovered = None
+        result.update(status="recovery_error", recovery_error_type=type(exc).__name__)
 
-    draft = recovered.scenario
+    result["stages"]["model"] = _stage_report(case, "model", scenario, diagnostics, trace.get("model"), readable=readable)
+    if recovered is None:
+        return result
     findings = recovered.interpretation.model_dump(mode="json")
-    diagnostics_after = findings["diagnostics"]
     result["stages"]["recovered"] = {
-        "scenario": draft, "diagnostics": diagnostics_after, "interpretation_status": findings["status"],
-        "technical": _validate_candidate(draft),
-        "scores": score_stage(draft, diagnostics_after, case.reference) if readable else None,
+        **_stage_report(case, "recovered", recovered.scenario, findings["diagnostics"], trace["recovered"], readable=readable),
+        "interpretation_status": findings["status"],
     }
-    result["diagnostic_changes"] = _diagnostic_changes(diagnostics, diagnostics_after)
+    result["diagnostic_changes"] = {
+        "added": sum(item["status"] == "added" for item in trace["recovered"]),
+        "removed": sum(item["status"] == "removed" for item in trace["model"]),
+        "retained": sum(item["status"] == "retained" for item in trace["recovered"]),
+    }
     return result
 
 
@@ -165,6 +133,7 @@ def _capture_live(case: EvaluationCase, attempt: int) -> Capture:
 def _backend_fingerprints() -> dict[str, str]:
     files = [
         "hi_scenario/evaluation.py", "hi_scenario/evaluation_cases.py", "hi_scenario/evaluation_scoring.py",
+        "hi_scenario/evaluation_diagnostics.py", "hi_scenario/evaluation_validation.py",
         "hi_scenario/interpretation.py", "hi_scenario/model.py", "hi_scenario/nebula.py", "hi_scenario/rdf.py",
         "hi_scenario/validation.py", "hi_scenario/vocabulary.py",
     ]
@@ -203,7 +172,7 @@ def _summary(report: dict) -> str:
             metrics.update({key: usage[key] for key in _TOKEN_COLUMNS if key in usage})
         if metrics:
             lines.append("  " + ", ".join(f"{key}={json.dumps(value)}" for key, value in metrics.items()))
-        for stage in _STAGES:
+        for stage in STAGES:
             data = result["stages"].get(stage)
             if data is None:
                 continue
@@ -212,6 +181,12 @@ def _summary(report: dict) -> str:
                 f"  {stage}: canonical {technical['canonical']}, RDF/vocabulary {technical['vocabulary_rdf']},"
                 f" SHACL {technical['shacl']}"
             )
+            if "assigned_scenario_id" in technical:
+                lines.append("    Used a local scenario ID for validation.")
+            for check, errors in technical["error_counts"].items():
+                if errors:
+                    details = ", ".join(f"{key}={value}" for key, value in sorted(errors.items()))
+                    lines.append(f"    {check} errors: {details}")
             if data["scores"] is None:
                 lines.append("    Scoring skipped")
                 continue
@@ -220,14 +195,24 @@ def _summary(report: dict) -> str:
                 reference = sum(group["reference_items"] for group in groups)
                 scored = sum(group["scored_reference_items"] for group in groups)
                 counts: Counter = Counter()
+                abstentions: Counter = Counter()
+                observations: Counter = Counter()
                 for group in groups:
-                    counts.update(group["outcomes"])
+                    counts.update(group["reference_outcomes"])
+                    observations.update(group["observation_outcomes"])
+                    abstentions.update(group.get("abstention_reporting", {}))
                 outcomes = ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
                 lines.append(f"    {axis}: {scored}/{reference} scored" + (f" ({outcomes})" if outcomes else ""))
+                if observations:
+                    details = ", ".join(f"{key}={value}" for key, value in sorted(observations.items()))
+                    lines.append(f"      Additional observations: {details}")
+                if abstentions:
+                    details = ", ".join(f"{key}={value}" for key, value in sorted(abstentions.items()))
+                    lines.append(f"      Correct abstentions: {details}")
         changes = result.get("diagnostic_changes")
         if changes is not None:
             lines.append(
-                f"  Diagnostic text comparison: {changes['added']} added,"
+                f"  Diagnostic provenance: {changes['added']} added by the backend,"
                 f" {changes['removed']} removed, {changes['retained']} retained"
             )
     return "\n".join(lines) + "\n"
@@ -252,20 +237,27 @@ def _csv_rows(report: dict):
             yield context
         for stage, data in result["stages"].items():
             groups = data["scores"]["summary"] if data["scores"] is not None else []
+            technical = data["technical"]
             stage_context = {**context, "stage": stage, **{
-                key: data["technical"][key] for key in ("canonical", "vocabulary_rdf", "shacl")
+                key: technical.get(key) for key in ("canonical", "vocabulary_rdf", "shacl", "assigned_scenario_id")
+            }, "technical_error_counts": json.dumps(technical["error_counts"], sort_keys=True), **{
+                f"diagnostics_{status}": count
+                for status, count in (result.get("diagnostic_changes") or {}).items()
             }}
             if not groups:
                 yield stage_context
             for group in groups:
-                for outcome, count in sorted(group["outcomes"].items()):
-                    yield {
-                        **stage_context, **{key: group[key] for key in (
-                            "axis", "category", "reference_items", "scored_reference_items", "review_reference_items",
-                            "observation_items",
-                        )},
-                        "outcome": outcome, "count": count,
-                    }
+                coverage = {key: group[key] for key in (
+                    "axis", "category", "reference_items", "scored_reference_items", "review_reference_items",
+                    "blocked_reference_items", "observation_items",
+                )}
+                groups_by_scope = {
+                    "reference": group["reference_outcomes"], "observation": group["observation_outcomes"],
+                    "abstention_reporting": group.get("abstention_reporting", {}),
+                }
+                for scope, outcomes in groups_by_scope.items():
+                    for outcome, count in sorted(outcomes.items()):
+                        yield {**stage_context, **coverage, "scope": scope, "outcome": outcome, "count": count}
 
 
 def _write_csv(path: Path, report: dict) -> None:
@@ -274,8 +266,10 @@ def _write_csv(path: Path, report: dict) -> None:
         "mode", "repetitions", "attempt", "source", "status",
         "capture", "capture_sha256", "case_description_sha256", "reference_sha256",
         *_INFERENCE_COLUMNS, *_TOKEN_COLUMNS, "failure_reason", "failure_status",
-        "stage", "canonical", "vocabulary_rdf", "shacl", "axis", "category", "reference_items",
-        "scored_reference_items", "review_reference_items", "observation_items", "outcome", "count",
+        "stage", "canonical", "vocabulary_rdf", "shacl", "assigned_scenario_id", "technical_error_counts",
+        "diagnostics_added", "diagnostics_removed", "diagnostics_retained", "axis", "category", "reference_items",
+        "scored_reference_items", "review_reference_items", "blocked_reference_items", "observation_items",
+        "scope", "outcome", "count",
     ]
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
@@ -344,11 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         output.mkdir(parents=True, exist_ok=False)
         capture_dir.mkdir()
         report = {
-            "schema_version": 1, "started_at": started.isoformat(),
+            "schema_version": 2, "started_at": started.isoformat(),
             "configuration": {
                 "mode": args.mode, "case_ids": list(cases), "repetitions": getattr(args, "repetitions", None),
             },
             "backend_sha256": _backend_fingerprints(),
+            "validation_versions": {name: version(name) for name in ("pydantic", "rdflib", "pyshacl")},
             "attempts": [],
         }
         for index, (case, capture) in enumerate(attempts, start=1):
