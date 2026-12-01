@@ -37,6 +37,7 @@ _PROVIDER_ERRORS = (
     "invalid_request_error", "invalid_api_key", "rate_limit_exceeded", "server_error",
 )
 Provider = Literal["nebula", "openai"]
+FailureReason = Literal["provider_failure", "unreadable_response", "incomplete_response"]
 
 
 @dataclass(frozen=True)
@@ -50,9 +51,14 @@ class InferenceResult:
 class NebulaError(RuntimeError):
     """A provider failure with a message safe to return to the researcher."""
 
-    def __init__(self, status_code: int, message: str):
+    def __init__(
+        self, status_code: int, message: str, *, reason: FailureReason = "provider_failure",
+        provider: Provider | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.reason = reason
+        self.provider = provider
 
 
 def _selected_provider() -> Provider:
@@ -292,15 +298,19 @@ def _post_chat(
     api_key: str, payload: dict, *, provider: Provider, endpoint: str, observe: Callable[[dict], None] | None,
 ) -> httpx.Response:
     if observe is not None:
-        system, user = (message["content"] for message in payload["messages"])
-        system_bytes = system.encode("utf-8")
+        system, user = payload["messages"]
+        system_bytes = system["content"].encode("utf-8")
         metadata = {
             "provider": provider,
             "requested_model": _identifier(payload["model"], _MODEL_ID, api_key),
-            "prompt_version": PROMPT_VERSION if system == _system_prompt() else None,
+            "prompt_version": PROMPT_VERSION if system["content"] == _system_prompt() else None,
             "prompt_sha256": sha256(system_bytes).hexdigest(),
             "system_utf8_bytes": len(system_bytes),
-            "user_utf8_bytes": len(user.encode("utf-8")),
+            "user_utf8_bytes": len(user["content"].encode("utf-8")),
+            "request_options": {
+                "instruction_role": system["role"],
+                **{name: payload[name] for name in ("temperature", "store") if name in payload},
+            },
         }
         start = perf_counter()
     try:
@@ -326,29 +336,35 @@ def request_interpretation(
         endpoint, label = ENDPOINT, "Nebula"
         api_key, model = _settings()
         if not api_key:
-            raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.")
+            raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.",
+                              provider=provider)
         if api_key in model:
-            raise NebulaError(503, "Check the Nebula model configuration on the backend.")
+            raise NebulaError(503, "Check the Nebula model configuration on the backend.", provider=provider)
     else:
         endpoint, label = OPENAI_ENDPOINT, "OpenAI"
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         model = os.environ.get("OPENAI_MODEL", "").strip()
         if (not api_key or not api_key.isascii() or not api_key.isprintable()
                 or _identifier(model, _MODEL_ID, api_key) is None or model.startswith("sk-")):
-            raise NebulaError(503, "Set OPENAI_API_KEY and a valid OPENAI_MODEL on the backend to use OpenAI.")
+            raise NebulaError(503, "Set OPENAI_API_KEY and a valid OPENAI_MODEL on the backend to use OpenAI.",
+                              provider=provider)
 
     try:
         response = _post_chat(api_key, _payload(model, description, provider=provider),
                               provider=provider, endpoint=endpoint, observe=observe)
         response.raise_for_status()
     except httpx.TimeoutException:
-        raise NebulaError(504, f"{label} took too long to complete the interpretation. Try again.") from None
+        raise NebulaError(504, f"{label} took too long to complete the interpretation. Try again.",
+                          provider=provider) from None
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
-            raise NebulaError(502, f"{label} rejected authentication. Check the backend configuration.") from None
-        raise NebulaError(502, f"{label} could not complete the interpretation. Check the model configuration or try again.") from None
+            raise NebulaError(502, f"{label} rejected authentication. Check the backend configuration.",
+                              provider=provider) from None
+        raise NebulaError(502, f"{label} could not complete the interpretation. Check the model configuration or try again.",
+                          provider=provider) from None
     except httpx.RequestError:
-        raise NebulaError(502, f"The backend could not connect to {label}. Check connectivity and try again.") from None
+        raise NebulaError(502, f"The backend could not connect to {label}. Check connectivity and try again.",
+                          provider=provider) from None
 
     try:
         body = response.json()
@@ -356,7 +372,8 @@ def request_interpretation(
         message = choice["message"]
         content = message["content"]
         if choice.get("finish_reason") not in (None, "stop") or message.get("refusal"):
-            raise NebulaError(502, f"{label} did not return a complete interpretation. Try again.")
+            raise NebulaError(502, f"{label} did not return a complete interpretation. Try again.",
+                              reason="incomplete_response", provider=provider)
         if not isinstance(content, str):
             raise TypeError("Expected text completion")
         # Some models wrap an otherwise exact JSON response in a Markdown fence.
@@ -365,4 +382,5 @@ def request_interpretation(
         output = json.loads(fenced[1] if fenced else content, parse_constant=_reject_non_json_constant)
         return InferenceResult(provider, model, output, _identifier(body.get("model"), _MODEL_ID, api_key))
     except (ValueError, KeyError, IndexError, TypeError, RecursionError):
-        raise NebulaError(502, f"{label} returned an unreadable interpretation. Try again.") from None
+        raise NebulaError(502, f"{label} returned an unreadable interpretation. Try again.",
+                          reason="unreadable_response", provider=provider) from None

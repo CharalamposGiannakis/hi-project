@@ -146,6 +146,30 @@ Remove-Item Env:HI_GRAPHDB_LIVE
 
 That test cleans up only its temporary graphs and does not restart GraphDB. The separate opt-in [persistence test](tests/test_graphdb_live.py) restarts local GraphDB; run it only when that interruption is acceptable. Local tests do not establish hosted HTTPS behavior. The [deployment runbook](docs/deployment.md) covers persistent volumes, deployment security, and the [local recovery rehearsal](docs/deployment.md#local-graphdb-recovery-rehearsal).
 
+### Interpretation evaluation
+
+Replay the bundled Maria and Atlas case from the repository root. The case reconstructs the synthetic environmental study and the decoded response is hand-authored. The reference is a partial, provisional engineering assessment pending scientific review.
+
+```powershell
+.\.venv\Scripts\python -m hi_scenario.evaluation replay
+```
+
+Each run writes to a new directory under the Git-ignored `.local/interpretation-evaluation/`. Open `summary.txt` for the model-to-recovery comparison, `results.json` for findings, validation and per-item outcomes, or `results.csv` for category counts and coverage. To compare backend revisions, use the same case and saved `captures/*.json` file with `replay --capture <path>` in both revisions. Check the capture and reference hashes in the reports. The Builder's JSON export and the interpretation API response contain recovered drafts and cannot serve as pre-recovery captures.
+
+Use `--case <path>` and `--capture <path>` for local inputs. Both options are repeatable. Use `--case-id <id>` to select cases and supply captures for those cases. Keep private cases and captures under `.local/` or outside the repository. Follow the [case](examples/evaluation/maria-atlas.case.json) and [capture](examples/evaluation/maria-atlas.capture.json) formats. Increment the case version when the description changes and the reference version when annotations change. For an external decoded response, place the JSON value in the capture's `output` field and set `source` to `external`.
+
+The `live` subcommand uses the same provider selection and inference path as the API. Configure Nebula or OpenAI as shown above and use only material authorized for that provider. The harness captures the requested model, any reported model, the effective prompt hash, and available timing and token counts. Failed attempts retain their status and available metadata without scores.
+
+```powershell
+.\.venv\Scripts\python -m hi_scenario.evaluation live --case-id maria-atlas --repetitions 2
+```
+
+The scorer uses singleton sections, explicit name aliases, textual selectors and annotated links to align records. A plausible unmatched record or finding goes to review. A missing record blocks its dependent assessments, and unresolved references have their own outcome. Coverage shows how many applicable reference items were scored, blocked or sent to review. Additional observations have separate counts.
+
+Annotations can apply to the model output, the recovered draft or both. Mapping annotations can list alternatives and allow abstention alongside those alternatives. For a partially annotated list, set `partial` to `true` to evaluate the known values and review additional approved values. Reports distinguish a correct abstention with a supporting diagnostic from a silent one or one with an uncertain diagnostic.
+
+The JSON report links retained and removed model findings to recovery and identifies backend additions. Diagnostic annotations use kind, field path and optional message fragments. Equivalent indexed and ID-based paths can match when they identify a unique record. Cascades are annotated patterns and their presence depends on the stage. Technical results include errors by class for canonical, HINT/RDF and SHACL checks. If the raw candidate omits its application-managed scenario ID, validation supplies a temporary ID in a copy. The capture retains the original response.
+
 The single-server container deployment has no Azure service dependency. The runbook also covers [migration to another Linux host](docs/deployment.md#migration-to-another-linux-host), including attaching a verified restored GraphDB volume. VU SciCloud access and hosting requirements must be confirmed before choosing target networking, TLS, storage, or changing the current service.
 
 ## Automated verification

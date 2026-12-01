@@ -130,6 +130,7 @@ def test_observer_receives_only_inference_metadata(stub_nebula):
         "prompt_version": nebula.PROMPT_VERSION, "prompt_sha256": nebula.system_prompt_sha256(),
         "system_utf8_bytes": len(nebula._system_prompt().encode("utf-8")),
         "user_utf8_bytes": len(json.dumps(DESCRIPTION, ensure_ascii=False).encode("utf-8")),
+        "request_options": {"instruction_role": "system", "temperature": 0},
         "elapsed_ms": event["elapsed_ms"], "http_status": 200, "response_media_type": "application/json",
         "completion_id": "chatcmpl_0123456789", "request_id": "req_0123456789", "finish_reason": "stop",
         "provider_error": None, "reasoning_present": True, "refusal_present": False,
@@ -138,6 +139,24 @@ def test_observer_receives_only_inference_metadata(stub_nebula):
                   "completion_tokens_details": {"reasoning_tokens": 63}},
     }
     assert event["elapsed_ms"] >= 0
+
+
+def test_observer_withholds_version_for_a_different_prompt(stub_nebula, monkeypatch):
+    build_payload = nebula._payload
+    alternate_prompt = "Alternate probe prompt"
+
+    def alternate_payload(*args, **kwargs):
+        payload = build_payload(*args, **kwargs)
+        payload["messages"][0]["content"] = alternate_prompt
+        return payload
+
+    monkeypatch.setattr(nebula, "_payload", alternate_payload)
+    stub_nebula(lambda _: completion("{}"))
+    events = []
+    nebula.request_interpretation(DESCRIPTION, observe=events.append)
+    (event,) = events
+    assert event["prompt_version"] is None
+    assert event["prompt_sha256"] == sha256(alternate_prompt.encode("utf-8")).hexdigest()
 
 
 def test_openai_reuses_exact_prompt_parser_and_observer(stub_nebula, monkeypatch):
@@ -172,7 +191,9 @@ def test_openai_reuses_exact_prompt_parser_and_observer(stub_nebula, monkeypatch
     assert event["provider"] == "openai"
     assert event["requested_model"] == OPENAI_MODEL and event["reported_model"] == reported_model
     assert event["finish_reason"] == "stop" and event["usage"] == usage
+    assert event["prompt_version"] == nebula.PROMPT_VERSION
     assert event["prompt_sha256"] == nebula.system_prompt_sha256()
+    assert event["request_options"] == {"instruction_role": "developer", "store": False}
     assert all(secret not in json.dumps(event) for secret in (KEY, OPENAI_KEY))
 
 
@@ -187,13 +208,16 @@ def test_invalid_provider_configuration_sends_no_request(stub_nebula, monkeypatc
     monkeypatch.setenv("OPENAI_API_KEY", key)
     monkeypatch.setenv("OPENAI_MODEL", model)
     requests = stub_nebula(lambda _: pytest.fail("Invalid configuration must not send a request"))
+    events = []
 
     with pytest.raises(nebula.NebulaError) as error:
-        nebula.request_interpretation(DESCRIPTION)
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
 
     assert error.value.status_code == 503
+    assert error.value.provider == ("openai" if provider == "openai" else None)
+    assert error.value.reason == "provider_failure"
     assert OPENAI_KEY not in str(error.value)
-    assert requests == []
+    assert requests == events == []
 
 
 def test_openai_error_is_safe_and_does_not_fall_back(stub_nebula, monkeypatch):
@@ -209,6 +233,8 @@ def test_openai_error_is_safe_and_does_not_fall_back(stub_nebula, monkeypatch):
         nebula.request_interpretation(DESCRIPTION, observe=events.append)
 
     assert error.value.status_code == 502 and "OpenAI" in str(error.value)
+    assert error.value.provider == "openai"
+    assert error.value.reason == "provider_failure"
     (request,) = requests
     assert str(request.url) == nebula.OPENAI_ENDPOINT
     (event,) = events
@@ -225,6 +251,8 @@ def test_observer_keeps_safe_status_when_provider_fails(stub_nebula):
         nebula.request_interpretation(DESCRIPTION, observe=events.append)
 
     assert error.value.status_code == 502
+    assert error.value.provider == "nebula"
+    assert error.value.reason == "provider_failure"
     (event,) = events
     assert event["http_status"] == 400
     assert event["provider_error"] == "context_length_exceeded"
@@ -296,9 +324,24 @@ def test_unreadable_or_malformed_local_file_is_safely_ignored(stub_nebula, monke
 def test_missing_key_keeps_backend_usable_and_does_not_send_a_request(stub_nebula, monkeypatch):
     monkeypatch.delenv("NEBULA_API_KEY")
     requests = stub_nebula(lambda _: pytest.fail("Unconfigured interpretation must not contact Nebula"))
+    events = []
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
+    assert error.value.status_code == 503
+    assert error.value.provider == "nebula"
+    assert error.value.reason == "provider_failure"
+    assert requests == events == []
+
+
+def test_nebula_model_containing_its_key_is_rejected(stub_nebula, monkeypatch):
+    monkeypatch.setenv("NEBULA_MODEL", f"example-model:{KEY}")
+    requests = stub_nebula(lambda _: pytest.fail("Invalid configuration must not contact Nebula"))
     with pytest.raises(nebula.NebulaError) as error:
         nebula.request_interpretation(DESCRIPTION)
     assert error.value.status_code == 503
+    assert error.value.provider == "nebula"
+    assert error.value.reason == "provider_failure"
+    assert KEY not in str(error.value)
     assert requests == []
 
 
@@ -325,22 +368,32 @@ def test_provider_transport_failure_has_a_safe_message(stub_nebula, failure, sta
     with pytest.raises(nebula.NebulaError) as error:
         nebula.request_interpretation(DESCRIPTION, observe=events.append)
     assert error.value.status_code == status
+    assert error.value.provider == "nebula"
+    assert error.value.reason == "provider_failure"
     assert KEY not in str(error.value)
     (event,) = events
     assert event["transport_error"] == ("timeout" if status == 504 else "connection_error")
     assert KEY not in json.dumps(event)
 
 
-@pytest.mark.parametrize("response", [
-    httpx.Response(200, text="not an API response"),
-    httpx.Response(200, json={"choices": []}),
-    completion(None),
-    completion("Provider text before a JSON object: {}"),
-    completion('{"value": NaN}'),
-    completion('{"scenario": null, "diagnostics": []}', finish_reason="length"),
+@pytest.mark.parametrize(("response", "reason"), [
+    (httpx.Response(200, text="not an API response"), "unreadable_response"),
+    (httpx.Response(200, json={"choices": []}), "unreadable_response"),
+    (completion(None), "unreadable_response"),
+    (completion("Provider text before a JSON object: {}"), "unreadable_response"),
+    (completion('{"value": NaN}'), "unreadable_response"),
+    (completion('{"scenario": null, "diagnostics": []}', finish_reason="length"), "incomplete_response"),
 ])
-def test_malformed_outputs_and_truncated_completions_are_rejected(stub_nebula, response):
+def test_malformed_outputs_and_truncated_completions_preserve_metadata(stub_nebula, response, reason):
     stub_nebula(lambda _: response)
+    events = []
     with pytest.raises(nebula.NebulaError) as error:
-        nebula.request_interpretation(DESCRIPTION)
+        nebula.request_interpretation(DESCRIPTION, observe=events.append)
     assert error.value.status_code == 502
+    assert error.value.provider == "nebula"
+    assert error.value.reason == reason
+    (event,) = events
+    assert event["provider"] == "nebula"
+    assert event["http_status"] == 200
+    if reason == "incomplete_response":
+        assert event["finish_reason"] == "length"
