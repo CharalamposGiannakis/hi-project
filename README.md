@@ -113,6 +113,26 @@ $env:HI_NEBULA_LIVE = '1'
 Remove-Item Env:HI_NEBULA_LIVE
 ```
 
+### Interpretation evaluation
+
+Replay the bundled Maria and Atlas case from the repository root. The case reconstructs the synthetic environmental study and the decoded response is hand-authored. The reference is a partial, provisional engineering assessment pending scientific review.
+
+```powershell
+.\.venv\Scripts\python -m hi_scenario.evaluation replay
+```
+
+Each run writes to a new directory under the Git-ignored `.local/interpretation-evaluation/`. Open `summary.txt` for the model-to-recovery comparison, `results.json` for findings, validation and per-item outcomes, or `results.csv` for category counts and coverage. To compare backend revisions, use the same case and saved `captures/*.json` file with `replay --capture <path>` in both revisions. Check the capture and reference hashes in the reports. The Builder's JSON export and the interpretation API response contain recovered drafts and cannot serve as pre-recovery captures.
+
+Use `--case <path>` and `--capture <path>` for local inputs. Both options are repeatable. Use `--case-id <id>` to select cases and supply captures for those cases. Keep private cases and captures under `.local/` or outside the repository. Follow the [case](examples/evaluation/maria-atlas.case.json) and [capture](examples/evaluation/maria-atlas.capture.json) formats. Increment the case version when the description changes and the reference version when annotations change. For an external decoded response, place the JSON value in the capture's `output` field and set `source` to `external`.
+
+The `live` subcommand explicitly sends selected descriptions to the configured provider. Use only material authorized for that provider. Nebula uses the local configuration above. For an OpenAI comparison, set `HI_LLM_PROVIDER=openai`, `OPENAI_MODEL`, and `OPENAI_API_KEY` in the evaluation process environment. Available model, exact prompt hash, timing and token counts are captured automatically. Failed attempts retain their status and available metadata without scores.
+
+```powershell
+.\.venv\Scripts\python -m hi_scenario.evaluation live --case-id maria-atlas --repetitions 2
+```
+
+The scorer aligns records by explicit name aliases, textual selectors and annotated links. It compares HINT fills against the listed alternatives and evaluates abstention separately from diagnostic reporting. Unannotated observations, ambiguous matches and annotations marked for review stay outside the scored denominator. Diagnostic rules use kinds, paths and message fragments. They count exact repeats and explicitly annotated false or cascading findings. Canonical, HINT/RDF and SHACL checks are separate from semantic scores. Raw candidates are validated as supplied, so the application-managed scenario ID can be missing as instructed by the prompt.
+
 For isolated live importer verification, from the repository root:
 
 ```powershell

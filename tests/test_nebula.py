@@ -203,3 +203,95 @@ def test_malformed_outputs_and_truncated_completions_are_rejected(stub_nebula, r
     with pytest.raises(nebula.NebulaError) as error:
         nebula.request_interpretation(DESCRIPTION)
     assert error.value.status_code == 502
+
+
+def test_evaluation_provider_is_opt_in_and_does_not_change_production_client(stub_nebula, monkeypatch):
+    monkeypatch.setenv("HI_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-openai-key")
+    monkeypatch.setenv("OPENAI_MODEL", "test-openai-model")
+    raw = {"scenario": None, "diagnostics": []}
+    requests = stub_nebula(lambda _: httpx.Response(200, headers={"X-Request-ID": "req_known"}, json={
+        "id": "chatcmpl-known",
+        "model": "reported-model",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "other": False},
+        "choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(raw), "reasoning": f"Private provider detail {KEY}",
+        }}],
+    }))
+    events = []
+
+    assert nebula.request_inference(DESCRIPTION, observe=events.append) == nebula.InferenceResult(
+        "openai", "test-openai-model", raw, "reported-model",
+    )
+    assert nebula.request_interpretation(DESCRIPTION) == (nebula.DEFAULT_MODEL, raw)
+    evaluation_request, production_request = requests
+    assert str(evaluation_request.url) == nebula.OPENAI_ENDPOINT
+    assert evaluation_request.headers["Authorization"] == "Bearer synthetic-openai-key"
+    payload = json.loads(evaluation_request.content)
+    assert payload["store"] is False
+    assert "temperature" not in payload
+    assert payload["messages"][0]["role"] == "developer"
+    assert payload["messages"][0]["content"] == json.loads(production_request.content)["messages"][0]["content"]
+    assert str(production_request.url) == nebula.ENDPOINT
+    assert production_request.headers["Authorization"] == f"Bearer {KEY}"
+    (event,) = events
+    assert event["provider"] == "openai"
+    assert event["requested_model"] == "test-openai-model"
+    assert event["reported_model"] == "reported-model"
+    assert event["prompt_version"] == "1a.2-v9"
+    assert event["prompt_sha256"] == nebula.system_prompt_sha256()
+    assert event["request_options"] == {"instruction_role": "developer", "store": False}
+    assert event["request_id"] == "req_known"
+    assert event["completion_id"] == "chatcmpl-known"
+    assert event["usage"] == {"prompt_tokens": 10, "completion_tokens": 2}
+    assert event["elapsed_ms"] >= 0
+    assert event["reasoning_present"] is True
+    assert KEY not in json.dumps(event)
+    assert "Private provider detail" not in json.dumps(event)
+
+
+@pytest.mark.parametrize(("response", "reason"), [
+    (completion("unreadable"), "unreadable_response"),
+    (completion("{}", finish_reason="length"), "incomplete_response"),
+    (httpx.Response(429, headers={"X-Request-ID": "req_" + KEY}, json={
+        "model": KEY, "error": {"code": "rate_limit_exceeded", "message": f"Private detail {KEY}"},
+    }), "provider_failure"),
+])
+def test_evaluation_preserves_safe_metadata_on_failures(stub_nebula, monkeypatch, response, reason):
+    monkeypatch.delenv("HI_LLM_PROVIDER", raising=False)
+    requests = stub_nebula(lambda _: response)
+    events = []
+
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_inference(DESCRIPTION, observe=events.append)
+
+    assert error.value.reason == reason
+    assert error.value.provider == "nebula"
+    (request,) = requests
+    assert str(request.url) == nebula.ENDPOINT
+    (event,) = events
+    assert event["provider"] == "nebula"
+    assert event["request_options"] == {"instruction_role": "system", "temperature": 0}
+    assert event["http_status"] == response.status_code
+    if reason == "provider_failure":
+        assert event["provider_error"] == "rate_limit_exceeded"
+        assert event["reported_model"] is None
+        assert event["request_id"] is None
+    assert KEY not in str(error.value) + json.dumps(event)
+
+
+@pytest.mark.parametrize(("selection", "provider"), [("openai", "openai"), ("nebula", "nebula"), ("unknown", None)])
+def test_evaluation_configuration_failure_identifies_only_valid_provider(stub_nebula, monkeypatch, selection, provider):
+    monkeypatch.setenv("HI_LLM_PROVIDER", selection)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("NEBULA_API_KEY")
+    requests = stub_nebula(lambda _: pytest.fail("Invalid configuration must not send requests"))
+    events = []
+
+    with pytest.raises(nebula.NebulaError) as error:
+        nebula.request_inference(DESCRIPTION, observe=events.append)
+
+    assert error.value.status_code == 503
+    assert error.value.provider == provider
+    assert error.value.reason == "provider_failure"
+    assert requests == events == []

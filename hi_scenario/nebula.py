@@ -1,12 +1,15 @@
-"""Request a draft interpretation from Nebula without trusting it as a Scenario."""
+"""Request draft interpretations for downstream validation."""
 
 import json
 import os
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
-from typing import NoReturn
+from time import perf_counter
+from typing import Literal, NoReturn
 
 import httpx
 
@@ -15,6 +18,7 @@ from .vocabulary import CATEGORIES, concepts
 
 
 ENDPOINT = "https://nebula.cs.vu.nl/api/chat/completions"
+OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 DEFAULT_MODEL = "FAST.gpt-oss:120b"
 PROMPT_VERSION = "1a.2-v9"
 TIMEOUT = httpx.Timeout(120.0, connect=10.0)
@@ -22,14 +26,46 @@ _LOCAL_CONFIG = Path(__file__).resolve().parents[1] / ".env.nebula"
 _CONFIG_LINE = re.compile(
     r"""(?:export\s+)?(NEBULA_API_KEY|NEBULA_MODEL)\s*=\s*('[^']*'|"[^"]*"|[^\s'"#][^\s'"]*)?\s*(?:#.*)?"""
 )
+_MODEL_ID = re.compile(r"[\w][\w./:-]{0,127}", re.ASCII)
+_REQUEST_ID = re.compile(
+    r"(?:chatcmpl[-_]|req[-_]|request[-_])[A-Za-z0-9_-]{1,96}|[a-fA-F0-9]{16,64}|"
+    r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+)
+_FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "function_call", "error", "abort")
+_PROVIDER_ERRORS = (
+    "context_length_exceeded", "max_context_length_exceeded", "model_not_found",
+    "invalid_request_error", "invalid_api_key", "rate_limit_exceeded", "server_error",
+)
+Provider = Literal["nebula", "openai"]
+FailureReason = Literal["provider_failure", "unreadable_response", "incomplete_response"]
+
+
+@dataclass(frozen=True)
+class InferenceResult:
+    provider: Provider
+    model: str
+    output: object
+    reported_model: str | None = None
 
 
 class NebulaError(RuntimeError):
     """A provider failure with a message safe to return to the researcher."""
 
-    def __init__(self, status_code: int, message: str):
+    def __init__(
+        self, status_code: int, message: str, *, reason: FailureReason = "provider_failure",
+        provider: Provider | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.reason = reason
+        self.provider = provider
+
+
+def _selected_provider() -> Provider:
+    provider = os.environ.get("HI_LLM_PROVIDER", "nebula").strip().lower()
+    if provider == "nebula" or provider == "openai":
+        return provider
+    raise NebulaError(503, "Set HI_LLM_PROVIDER to nebula or openai on the backend.")
 
 
 def _read_local_settings() -> dict[str, str]:
@@ -197,40 +233,170 @@ def _reject_non_json_constant(constant: str) -> NoReturn:
     raise ValueError(f"Invalid JSON constant: {constant}")
 
 
-def request_interpretation(description: dict[str, str]) -> tuple[str, object]:
-    """Return the requested model identifier and its decoded, unvalidated JSON value."""
-    api_key, model = _settings()
-    if not api_key:
-        raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.")
-    payload = {"model": model, "temperature": 0, "messages": [
-        {"role": "system", "content": _system_prompt()},
+def _payload(model: str, description: dict[str, str], *, provider: Provider) -> dict:
+    # OpenAI reasoning models can reject explicit sampling parameters.
+    options = {"temperature": 0} if provider == "nebula" else {"store": False}
+    instruction_role = "system" if provider == "nebula" else "developer"
+    return {"model": model, **options, "messages": [
+        {"role": instruction_role, "content": _system_prompt()},
         {"role": "user", "content": json.dumps(description, ensure_ascii=False)},
     ]}
 
+
+def _object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _counts(source: dict, *names: str) -> dict:
+    return {name: source[name] for name in names if type(source.get(name)) is int and source[name] >= 0}
+
+
+def _identifier(value: object, pattern: re.Pattern, api_key: str) -> str | None:
+    if isinstance(value, str) and pattern.fullmatch(value) and (not api_key or api_key not in value):
+        return value
+    return None
+
+
+def _response_metadata(response: httpx.Response, api_key: str) -> dict:
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type not in ("application/json", "application/problem+json", "text/html", "text/plain"):
+        media_type = None
+    try:
+        body = _object(response.json())
+    except (ValueError, RecursionError):
+        body = {}
+    choices = body.get("choices")
+    choice = _object(choices[0]) if isinstance(choices, list) and choices else {}
+    message = _object(choice.get("message"))
+    finish = choice.get("finish_reason")
+    error = _object(body.get("error"))
+    usage = _object(body.get("usage"))
+    counts = _counts(usage, "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_tokens",
+                     "cache_read_input_tokens", "cache_creation_input_tokens")
+    for field in ("prompt_tokens_details", "completion_tokens_details"):
+        details = _counts(_object(usage.get(field)), "cached_tokens", "reasoning_tokens",
+                          "cache_read_input_tokens", "cache_creation_input_tokens")
+        if details:
+            counts[field] = details
+
+    return {
+        "http_status": response.status_code,
+        "response_media_type": media_type,
+        "reported_model": _identifier(body.get("model"), _MODEL_ID, api_key),
+        "completion_id": _identifier(body.get("id"), _REQUEST_ID, api_key),
+        "request_id": _identifier(response.headers.get("x-request-id"), _REQUEST_ID, api_key),
+        "finish_reason": finish if finish is None or finish in _FINISH_REASONS else "other",
+        "provider_error": next((error[field] for field in ("code", "type")
+                                if error.get(field) in _PROVIDER_ERRORS), None),
+        "usage": counts,
+        "reasoning_present": any(bool(message.get(field)) for field in ("reasoning", "reasoning_content", "reasoning_details")),
+        "refusal_present": bool(message.get("refusal")),
+    }
+
+
+def _post_chat(
+    api_key: str, payload: dict, *, provider: Provider, endpoint: str, observe: Callable[[dict], None] | None,
+) -> httpx.Response:
+    if observe is not None:
+        system, user = payload["messages"]
+        system_bytes = system["content"].encode("utf-8")
+        metadata = {
+            "provider": provider,
+            "requested_model": _identifier(payload["model"], _MODEL_ID, api_key),
+            "prompt_version": PROMPT_VERSION,
+            "prompt_sha256": sha256(system_bytes).hexdigest(),
+            "system_utf8_bytes": len(system_bytes),
+            "user_utf8_bytes": len(user["content"].encode("utf-8")),
+            "request_options": {
+                "instruction_role": system["role"],
+                **{name: payload[name] for name in ("temperature", "store") if name in payload},
+            },
+        }
+        start = perf_counter()
     try:
         with httpx.Client(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
-            response = client.post(ENDPOINT, headers={"Authorization": f"Bearer {api_key}"}, json=payload)
-            response.raise_for_status()
-    except httpx.TimeoutException:
-        raise NebulaError(504, "Nebula took too long to complete the interpretation. Try again.") from None
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (401, 403):
-            raise NebulaError(502, "Nebula rejected authentication. Check the backend configuration.") from None
-        raise NebulaError(502, "Nebula could not complete the interpretation. Check the model configuration or try again.") from None
-    except httpx.RequestError:
-        raise NebulaError(502, "The backend could not connect to Nebula. Check connectivity and try again.") from None
+            response = client.post(endpoint, headers={"Authorization": f"Bearer {api_key}"}, json=payload)
+    except httpx.RequestError as exc:
+        if observe is not None:
+            failure = "timeout" if isinstance(exc, httpx.TimeoutException) else "connection_error"
+            observe({**metadata, "elapsed_ms": round((perf_counter() - start) * 1000), "transport_error": failure})
+        raise
+    if observe is not None:
+        elapsed_ms = round((perf_counter() - start) * 1000)
+        observe({**metadata, "elapsed_ms": elapsed_ms, **_response_metadata(response, api_key)})
+    return response
+
+
+def _request_inference(
+    description: dict[str, str], api_key: str, model: str, *, provider: Provider,
+    observe: Callable[[dict], None] | None = None,
+) -> InferenceResult:
+    if provider == "nebula":
+        endpoint, label = ENDPOINT, "Nebula"
+        if not api_key:
+            raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.",
+                              provider=provider)
+    else:
+        endpoint, label = OPENAI_ENDPOINT, "OpenAI"
 
     try:
-        choice = response.json()["choices"][0]
+        response = _post_chat(api_key, _payload(model, description, provider=provider),
+                              provider=provider, endpoint=endpoint, observe=observe)
+        response.raise_for_status()
+    except httpx.TimeoutException:
+        raise NebulaError(504, f"{label} took too long to complete the interpretation. Try again.",
+                          provider=provider) from None
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise NebulaError(502, f"{label} rejected authentication. Check the backend configuration.",
+                              provider=provider) from None
+        raise NebulaError(502, f"{label} could not complete the interpretation. Check the model configuration or try again.",
+                          provider=provider) from None
+    except httpx.RequestError:
+        raise NebulaError(502, f"The backend could not connect to {label}. Check connectivity and try again.",
+                          provider=provider) from None
+
+    try:
+        body = response.json()
+        choice = body["choices"][0]
         message = choice["message"]
         content = message["content"]
         if choice.get("finish_reason") not in (None, "stop") or message.get("refusal"):
-            raise NebulaError(502, "Nebula did not return a complete interpretation. Try again.")
+            raise NebulaError(502, f"{label} did not return a complete interpretation. Try again.",
+                              reason="incomplete_response", provider=provider)
         if not isinstance(content, str):
             raise TypeError("Expected text completion")
         # Some models wrap an otherwise exact JSON response in a Markdown fence.
         content = content.strip()
         fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", content, re.IGNORECASE | re.DOTALL)
-        return model, json.loads(fenced[1] if fenced else content, parse_constant=_reject_non_json_constant)
+        output = json.loads(fenced[1] if fenced else content, parse_constant=_reject_non_json_constant)
+        return InferenceResult(provider, model, output, _identifier(body.get("model"), _MODEL_ID, api_key))
     except (ValueError, KeyError, IndexError, TypeError, RecursionError):
-        raise NebulaError(502, "Nebula returned an unreadable interpretation. Try again.") from None
+        raise NebulaError(502, f"{label} returned an unreadable interpretation. Try again.",
+                          reason="unreadable_response", provider=provider) from None
+
+
+def request_interpretation(description: dict[str, str]) -> tuple[str, object]:
+    """Return the Nebula model identifier and its decoded, unvalidated JSON value."""
+    api_key, model = _settings()
+    result = _request_inference(description, api_key, model, provider="nebula")
+    return result.model, result.output
+
+
+def request_inference(
+    description: dict[str, str], *, observe: Callable[[dict], None] | None = None,
+) -> InferenceResult:
+    """Use the evaluation provider selector and optionally observe content-free metadata."""
+    provider = _selected_provider()
+    if provider == "nebula":
+        api_key, model = _settings()
+        if api_key and api_key in model:
+            raise NebulaError(503, "Check the Nebula model configuration on the backend.", provider=provider)
+    else:
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        model = os.environ.get("OPENAI_MODEL", "").strip()
+        if (not api_key or not api_key.isascii() or not api_key.isprintable()
+                or _identifier(model, _MODEL_ID, api_key) is None or model.startswith("sk-")):
+            raise NebulaError(503, "Set OPENAI_API_KEY and a valid OPENAI_MODEL on the backend to use OpenAI.",
+                              provider=provider)
+    return _request_inference(description, api_key, model, provider=provider, observe=observe)

@@ -1,0 +1,178 @@
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from hi_scenario import evaluation, nebula
+from hi_scenario.evaluation_cases import Capture, EvaluationCase, load_input
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "examples" / "evaluation"
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def _only_attempt(output):
+    attempt, = _read(output / "results.json")["attempts"]
+    return attempt
+
+
+def _outcomes(stage):
+    return {row["key"]: row["outcome"] for row in stage["scores"]["rows"] if row["key"] is not None}
+
+
+def _no_provider(monkeypatch):
+    def contacted(*args, **kwargs):
+        pytest.fail("Offline replay contacted the provider")
+
+    monkeypatch.setattr(nebula, "request_inference", contacted)
+
+
+def test_bundled_offline_workflow_and_replay_saved_capture(tmp_path, monkeypatch, capsys):
+    _no_provider(monkeypatch)
+    first = tmp_path / "offline"
+    assert evaluation.main(["replay", "--output-dir", str(first)]) == 0
+    result = _only_attempt(first)
+    assert result["source"] == "synthetic_mock"
+    assert result["inference_metadata"] == {}
+    before, after = result["stages"].values()
+    assert _outcomes(before)["goal-requires-collection"] == "omission"
+    assert _outcomes(after)["goal-requires-collection"] == "match"
+    assert _outcomes(before)["maria-role"] == _outcomes(after)["maria-role"] == "wrong_fill"
+    assert _outcomes(before)["use-case-concept"] == _outcomes(after)["use-case-concept"] == "review"
+    assert _outcomes(before)["false-transparency-gap"] == "false_finding"
+    assert _outcomes(after)["goal-validation-cascade"] == "cascade"
+    assert result["diagnostic_changes"] == {"added": 5, "removed": 2, "retained": 3}
+    saved_capture = first / result["capture"]
+    assert _read(saved_capture)["output"] == _read(FIXTURES / "maria-atlas.capture.json")["output"]
+
+    second = tmp_path / "replay"
+    assert evaluation.main(["replay", "--capture", str(saved_capture), "--output-dir", str(second)]) == 0
+    replayed = _only_attempt(second)
+    assert replayed["capture_sha256"] == result["capture_sha256"]
+    assert {stage: data["scores"]["summary"] for stage, data in replayed["stages"].items()} == {
+        stage: data["scores"]["summary"] for stage, data in result["stages"].items()
+    }
+
+    with (second / "results.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert {row["stage"] for row in rows} == {"model", "recovered"}
+    assert any(row["axis"] == "mappings" and row["reference_items"] == "2" for row in rows)
+    assert "mappings: 6/7 scored" in (second / "summary.txt").read_text(encoding="utf-8")
+    assert "Reports and replay captures saved" in capsys.readouterr().out
+
+
+def test_live_is_explicit_and_retains_failures_for_offline_replay(tmp_path, monkeypatch):
+    case = _read(FIXTURES / "maria-atlas.case.json")
+    other_case = _write(tmp_path / "other.json", {**case, "id": "other"})
+    requests = []
+    raw = {"scenario": None, "diagnostics": []}
+
+    def fake_inference(description, *, observe):
+        requests.append(description)
+        observe({"provider": "nebula", "elapsed_ms": 8, "usage": {"total_tokens": 23}})
+        if len(requests) == 2:
+            raise nebula.NebulaError(502, "Provider could not decode", reason="unreadable_response", provider="nebula")
+        return nebula.InferenceResult("nebula", "requested", raw, "reported")
+
+    monkeypatch.setattr(nebula, "request_inference", fake_inference)
+    output = tmp_path / "live"
+    assert evaluation.main([
+        "live", "--case", str(FIXTURES / "maria-atlas.case.json"), "--case", str(other_case),
+        "--case-id", "other", "--repetitions", "2", "--output-dir", str(output),
+    ]) == 1
+    assert requests == [case["description"], case["description"]]
+    report = _read(output / "results.json")
+    assert report["configuration"] == {"mode": "live", "case_ids": ["other"], "repetitions": 2}
+    success, failure = report["attempts"]
+    assert success["inference_metadata"] == {
+        "prompt_version": "1a.2-v9", "prompt_sha256": nebula.system_prompt_sha256(),
+        "provider": "nebula", "elapsed_ms": 8, "usage": {"total_tokens": 23},
+        "requested_model": "requested", "reported_model": "reported",
+    }
+    assert _read(output / success["capture"])["output"] == raw
+    assert failure["status"] == "inference_failure"
+    assert failure["failure"] == {"reason": "unreadable_response", "status": 502}
+    assert failure["stages"] == {}
+    failure_capture = output / failure["capture"]
+    assert "output" not in _read(failure_capture)
+
+    _no_provider(monkeypatch)
+    replay = tmp_path / "failed-replay"
+    assert evaluation.main([
+        "replay", "--case", str(other_case), "--capture", str(failure_capture), "--output-dir", str(replay),
+    ]) == 1
+    assert _only_attempt(replay)["stages"] == {}
+
+
+@pytest.mark.parametrize("old_export", [
+    {"scenario": {}, "interpretation": {"diagnostics": []}},
+    {"source_description": {}, "scenario": {}, "interpretation": {"generated_scenario": {}}},
+    {
+        "schema_version": 1, "kind": "decoded_output", "case_id": "maria-atlas", "case_version": 1,
+        "source": "external", "output": {"scenario": {}, "interpretation": {}},
+    },
+])
+def test_replay_rejects_recovered_only_exports(old_export, tmp_path, monkeypatch, capsys):
+    _no_provider(monkeypatch)
+    path = _write(tmp_path / "recovered.json", old_export)
+    output = tmp_path / "run"
+    with pytest.raises(SystemExit) as exc:
+        evaluation.main(["replay", "--capture", str(path), "--output-dir", str(output)])
+    assert exc.value.code == 2
+    assert "recovered-only" in capsys.readouterr().err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("output", [
+    ["not a readable interpretation"],
+    {"scenario": {}, "diagnostics": []},
+    {"scenario": {"unrecognized": "content"}, "diagnostics": []},
+])
+def test_unreadable_decoded_values_are_not_scored_as_successful_empty_interpretations(output):
+    case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
+    good = load_input(FIXTURES / "maria-atlas.capture.json", Capture)
+    unreadable = good.model_copy(update={"output": output})
+    result = evaluation.evaluate_capture(case, unreadable)
+    assert result["status"] == "unreadable_decoded_output"
+    assert result["stages"]["model"]["scores"] is None
+    assert result["stages"]["recovered"]["scores"] is None
+    assert result["stages"]["recovered"]["diagnostics"]
+    abstained = good.model_copy(update={"output": {"scenario": None, "diagnostics": []}})
+    assert evaluation.evaluate_capture(case, abstained)["stages"]["model"]["scores"] is not None
+
+
+def test_capture_binding_rejects_different_source_but_allows_new_reference():
+    case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
+    capture = load_input(FIXTURES / "maria-atlas.capture.json", Capture)
+    changed_source = case.model_copy(update={"description": {"full_description": "Different source."}})
+    with pytest.raises(ValueError, match="description digest"):
+        evaluation.evaluate_capture(changed_source, capture)
+    new_reference = case.reference.model_copy(update={"version": 2})
+    new_case = case.model_copy(update={"reference": new_reference})
+    assert evaluation.evaluate_capture(new_case, capture)["reference_version"] == 2
+
+
+def test_technical_validation_is_separate_from_semantic_scores():
+    case = load_input(FIXTURES / "maria-atlas.case.json", EvaluationCase)
+    scenario = _read(ROOT / "examples" / "s1.json")
+    scenario["goal"]["required_tasks"] = [task["id"] for task in scenario["tasks"]]
+    raw = {"scenario": scenario, "diagnostics": []}
+    capture = Capture(
+        schema_version=1, kind="decoded_output", source="external",
+        case_id=case.id, case_version=case.version, output=raw,
+    )
+    evaluated = evaluation.evaluate_capture(case, capture)
+    for data in evaluated["stages"].values():
+        assert data["technical"]["canonical"] == data["technical"]["vocabulary_rdf"] == "valid"
+        assert data["technical"]["shacl"] == "conforms"
+        assert _outcomes(data)["maria"] == "omission"

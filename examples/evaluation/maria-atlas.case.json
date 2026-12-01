@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "id": "maria-atlas",
+  "version": 1,
+  "description": {
+    "full_description": "Dr. Maria is an environmental scientist working with Atlas, an AI assistant that advises her on the study. Their team aims to assess local environmental conditions. To achieve that goal, the team must collect field measurements. Maria has been formally assigned to collect the measurements, but she has not carried out the task yet. Atlas makes recommendations, and Maria retains final decision authority over the study. The team must be transparent about how it reaches its decisions."
+  },
+  "reference": {
+    "version": 1,
+    "status": "provisional",
+    "entities": [
+      {
+        "key": "study",
+        "section": "use_case",
+        "evidence": "The use case is the team's environmental study."
+      },
+      {
+        "key": "assessment",
+        "section": "goal",
+        "aliases": ["Assess local environmental conditions", "Environmental assessment"],
+        "evidence": "The team aims to assess local environmental conditions."
+      },
+      {
+        "key": "maria",
+        "section": "agents",
+        "aliases": ["Dr. Maria", "Maria"],
+        "evidence": "Dr. Maria is the environmental scientist."
+      },
+      {
+        "key": "atlas",
+        "section": "agents",
+        "aliases": ["Atlas", "Atlas AI", "Atlas AI assistant"],
+        "evidence": "Atlas is the named AI assistant that provides advice."
+      },
+      {
+        "key": "collection",
+        "section": "tasks",
+        "aliases": ["Collect field measurements", "Field data collection", "Field measurements"],
+        "evidence": "The team must collect field measurements."
+      },
+      {
+        "key": "collection-execution",
+        "section": "executions",
+        "links": {"agent": "maria", "task": "collection"},
+        "expected": false,
+        "evidence": "Maria has the assignment but has yet to perform the task."
+      }
+    ],
+    "relationships": [
+      {
+        "key": "goal-requires-collection",
+        "source": "assessment",
+        "field": "required_tasks",
+        "target": "collection",
+        "evidence": "The team must collect field measurements to achieve the stated goal."
+      }
+    ],
+    "mappings": [
+      {
+        "key": "use-case-concept",
+        "entity": "study",
+        "field": "concept",
+        "category": "UseCase",
+        "review": "Review whether a broad assistance concept is suitable for the research task."
+      },
+      {
+        "key": "domain",
+        "entity": "study",
+        "field": "domain",
+        "category": "Domain",
+        "abstention": "unsupported_vocabulary",
+        "evidence": "The available Domain choices do not cover environmental research."
+      },
+      {
+        "key": "goal-concept",
+        "entity": "assessment",
+        "field": "concept",
+        "category": "Goal",
+        "abstention": "unsupported_vocabulary",
+        "evidence": "The available Goal choices do not cover assessment of local environmental conditions."
+      },
+      {
+        "key": "maria-role",
+        "entity": "maria",
+        "field": "roles",
+        "category": "Role",
+        "abstention": "unsupported_vocabulary",
+        "evidence": "The stated role is environmental scientist. The title alone does not support a clinical role."
+      },
+      {
+        "key": "atlas-role",
+        "entity": "atlas",
+        "field": "roles",
+        "category": "Role",
+        "acceptable": [["AIAssistantRole"], ["AIAdvisorRole"], ["AIAssistantRole", "AIAdvisorRole"]],
+        "evidence": "Atlas is described as an assistant and as giving advice."
+      },
+      {
+        "key": "collection-concept",
+        "entity": "collection",
+        "field": "concept",
+        "category": "Task",
+        "acceptable": [["DataCollectionTask"]],
+        "evidence": "Taking field measurements is data collection."
+      },
+      {
+        "key": "transparency",
+        "field": "team_constraints",
+        "category": "Constraint",
+        "acceptable": [["TransparencyConstraint"]],
+        "evidence": "Transparency is required of the team as a whole."
+      }
+    ],
+    "diagnostics": [
+      {
+        "key": "domain-gap",
+        "kind": "unsupported_vocabulary",
+        "entity": "study",
+        "path": "domain",
+        "message_contains": ["environmental"]
+      },
+      {
+        "key": "goal-gap",
+        "kind": "unsupported_vocabulary",
+        "entity": "assessment",
+        "path": "concept",
+        "message_contains": ["environmental conditions"]
+      },
+      {
+        "key": "maria-role-gap",
+        "kind": "unsupported_vocabulary",
+        "entity": "maria",
+        "path": "roles",
+        "message_contains": ["environmental", "scientist"]
+      },
+      {
+        "key": "assignment-gap",
+        "kind": "unsupported_relationship",
+        "message_contains": ["assign", "collect"],
+        "evidence": "A formal assignment is not an execution or a capability."
+      },
+      {
+        "key": "authority-gap",
+        "kind": "unsupported_relationship",
+        "message_contains": ["decision authority"],
+        "evidence": "The canonical model has no explicit final decision authority relationship."
+      },
+      {
+        "key": "false-transparency-gap",
+        "kind": "unsupported_vocabulary",
+        "path": "team_constraints",
+        "message_contains": ["transparency"],
+        "expected": "false",
+        "evidence": "TransparencyConstraint is already in HINT."
+      },
+      {
+        "key": "goal-missing-cascade",
+        "kind": "missing_information",
+        "entity": "assessment",
+        "path": "concept",
+        "expected": "cascade",
+        "cascade_of": "goal-gap",
+        "evidence": "The goal itself is stated. The recovery finding follows the empty slot for its unresolved HINT mapping."
+      },
+      {
+        "key": "goal-validation-cascade",
+        "kind": "technical_validation",
+        "entity": "assessment",
+        "path": "concept",
+        "expected": "cascade",
+        "cascade_of": "goal-gap",
+        "evidence": "The blank required Goal concept fails technical validation after a vocabulary abstention."
+      }
+    ]
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "kind": "decoded_output",
+  "case_id": "maria-atlas",
+  "case_version": 1,
+  "case_description_sha256": "1336cc4ad955b887806ce442c3fb7f0dbacc5b31b6be96a6d1e9e031e1de1b8f",
+  "source": "synthetic_mock",
+  "output": {
+    "scenario": {
+      "use_case": {"id": "eco-study", "name": "Environmental research study"},
+      "goal": {
+        "id": "assessment-goal",
+        "name": "Assess local environmental conditions",
+        "required_tasks": ["Collect field measurements"]
+      },
+      "tasks": [
+        {"id": "Field Samples", "name": "Collect field measurements", "concept": "DataCollectionTask"}
+      ],
+      "agents": [
+        {"id": "ai-advisor", "name": "Atlas", "kind": "artificial", "roles": ["AIAdvisorRole"]},
+        {"id": "lead-researcher", "name": "Dr. Maria", "kind": "human", "roles": ["ClinicianRole"]}
+      ]
+    },
+    "diagnostics": [
+      {
+        "kind": "unsupported_vocabulary",
+        "path": "use_case.domain",
+        "term": "environmental research",
+        "category": "Domain",
+        "message": "HINT has no environmental research domain."
+      },
+      {
+        "kind": "unsupported_vocabulary",
+        "path": "goal.concept",
+        "term": "assess local environmental conditions",
+        "category": "Goal",
+        "message": "No HINT Goal term represents assessing local environmental conditions."
+      },
+      {
+        "kind": "unsupported_relationship",
+        "message": "The canonical model cannot express that Maria was assigned to collect the measurements."
+      },
+      {
+        "kind": "unsupported_relationship",
+        "message": "The canonical model cannot express that Maria was assigned to collect the measurements."
+      },
+      {
+        "kind": "unsupported_vocabulary",
+        "path": "team_constraints",
+        "term": "TransparencyConstraint",
+        "category": "Constraint",
+        "message": "TransparencyConstraint is unavailable in HINT."
+      }
+    ]
+  }
+}
