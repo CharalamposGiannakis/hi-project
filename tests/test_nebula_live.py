@@ -24,16 +24,19 @@ pytestmark = pytest.mark.skipif(
 
 
 def _interpret(case, description):
+    if nebula._selected_provider() != "nebula":
+        pytest.fail("Set HI_LLM_PROVIDER=nebula for the Nebula live suite.", pytrace=False)
     submitted = InterpretationRequest(description=description)
     start = monotonic()
     try:
-        model, raw = nebula.request_interpretation(submitted.description)
+        inference = nebula.request_interpretation(submitted.description)
     except nebula.NebulaError as error:
         if error.status_code == 503:
             pytest.fail("Set NEBULA_API_KEY in the environment or .env.nebula for live tests.", pytrace=False)
         pytest.fail(str(error), pytrace=False)
     result = assemble_interpretation(
-        raw, model, nebula.PROMPT_VERSION, prompt_sha256=nebula.system_prompt_sha256(),
+        inference.output, inference.model, nebula.PROMPT_VERSION, prompt_sha256=nebula.system_prompt_sha256(),
+        provider=inference.provider, reported_model=inference.reported_model,
     )
     findings = result.interpretation
     candidate = result.scenario or {}

@@ -13,14 +13,14 @@ The [hosted MVP](https://hi-project-demo.duckdns.org) is an authenticated resear
 Home is the default landing page. Use the application sidebar to open the Scenario Builder, Scientific Knowledge Management, or Knowledge Explorer. Hide or show navigation from the page heading to make more room for your work. The Builder places validation and JSON beside the editor when the available workspace is wide enough, and below it on smaller screens. Scientific Knowledge Management currently shows a planned-feature placeholder. Switching views preserves the open Builder and Explorer session state.
 
 1. In **Describe with AI**, choose **Write full description** to type or paste a scenario, or use **Previous** and **Next** to answer the optional guided questions. Use **Add additional notes** for supplementary information. **View full description** and the JSON preview show the text from all three inputs.
-2. Choose **Convert to JSON using AI** to send your description to VU Nebula. Review the proposed facts and HINT mappings in the Structured Editor. **Scenario JSON** holds interpretation findings about missing or unsupported information. Review the source evidence before accepting any proposed scientific fact.
+2. Choose **Convert to JSON using AI** to send your description to the backend’s configured provider (VU Nebula by default). Review the proposed facts and HINT mappings in the Structured Editor. **Scenario JSON** holds interpretation findings about missing or unsupported information. Review the source evidence before accepting any proposed scientific fact.
 3. Switch to **Structured Editor** at any point to add or edit HINT-backed fields. Use **Expand all** or **Collapse all** to navigate the eleven sections. Your answers and structured edits stay available as you switch between input methods. **Load S1 example** opens the bundled canonical scenario.
 4. Choose **Validate Scenario** when you're ready for a technical check. Follow diagnostics to fields that need correction. A valid result includes N-Triples and the SHACL report. Choose **Add to Knowledge Explorer →** to add a selected provisional snapshot and open the Explorer. Editing the structured scenario makes its validation stale, so validate again before adding another snapshot. Scientific approval is a separate process.
 5. In **Knowledge Explorer**, select session scenarios, shared knowledge, or both. Select a competency question and any HINT filters, then choose **Run Query**. Each result identifies its source scenario and links its evidence to RDF identifiers. Returning to **Scenario Builder** keeps the open draft and edits. You can load or create another scenario, validate it, and add another independent snapshot.
 6. Use **Find concepts** to select a capability, constraint, method, or metric across the chosen scenarios. Use **Compare scenarios** to select two sources, including at least one session scenario, and inspect which concepts are recorded in both sources or in only one. Each row retains its entity, recorded relationship, source status, and RDF evidence.
 7. In the Explorer, select multiple JSON files with **Upload scenario files**. Canonical JSON and Pillar 1 draft exports with a complete scenario are accepted. Each file receives a technical check and joins the same provisional session collection as Builder snapshots. Select or deselect entries for CQ execution and concept search, compare selected sources, or remove entries from the session.
 
-**Download JSON** saves incomplete descriptions and partial candidates. A draft holds the full description, guided answers, and notes in `source_description` and the editable candidate in `scenario`. The `interpretation` record retains the text sent to Nebula, the generated candidate, findings, model identifier, and prompt version. When the description or candidate has changed, those findings refer to the original proposal. After the structured scenario passes local form checks, **Download canonical JSON** exports the scenario for use with the API. **Open JSON file…** accepts either format.
+**Download JSON** saves incomplete descriptions and partial candidates. A draft holds the full description, guided answers, and notes in `source_description` and the editable candidate in `scenario`. The `interpretation` record retains the text sent to the provider, the generated candidate, findings, provider, requested model, prompt version, and any model identifier reported by the provider. When the description or candidate has changed, those findings refer to the original proposal. After the structured scenario passes local form checks, **Download canonical JSON** exports the scenario for use with the API. **Open JSON file…** accepts either format.
 
 **Open JSON in new tab** opens a read-only snapshot viewer. **Refresh JSON** or reloading the viewer retrieves the latest draft directly from the open Builder tab. Reloading the Builder requires opening a new viewer. The viewer uses BroadcastChannel and keeps its snapshot in memory until you refresh or close it.
 
@@ -35,7 +35,7 @@ Each scenario has one use case, an implicit HI team, one goal, at least one task
 Entity identities are application-assigned and scenario-scoped; shared names, types, roles, or HINT concepts do not merge individuals. JSON import/export preserves the representation. See [semantic reconciliation](docs/semantic-reconciliation.md) for model assumptions, literal handling, and source coverage.
 
 - **Validation has limits.** HINT categories and references are checked by Python; passing the existing SHACL shapes does not establish full ontology completeness or research correctness. Some canonical examples retain documented omissions or provisional alignments awaiting Ilaria's confirmation.
-- **Interpretations need review.** Nebula can miss, misclassify, or introduce facts. Use the source description, proposal, and findings to check the result. The full description is sent to Nebula when you request interpretation. Submit only content authorized for that service. [VU Nebula](https://rdm.vu.nl/tools/nebula/index.html)
+- **Interpretations need review.** Models can miss, misclassify, or introduce facts. Use the source description, proposal, and findings to check the result. The backend submits the complete accepted description to the configured provider. Submit only content authorized for that service. [VU Nebula](https://rdm.vu.nl/tools/nebula/index.html)
 - **Explorer coverage.** All twelve original questions are listed. CQ1 lists team members and roles. CQ2 derives team coverage of recorded requirements. CQ5 follows execution-linked interactions. CQ6 follows methods to recorded executions, tasks, and goals. CQ7 follows evaluation and experiment metrics to assessed task executions, keeping metric sources distinct. CQ8 retrieves goal-linked experiments, metrics, and hypotheses. CQ9 shows contextual constraints and recorded influence links. CQ10 finds constraints shared by at least two distinct use-case identities and shows associated team members. CQ11 lists contextual phenomena. CQ3, CQ4, and CQ12 display **Scientific review pending** with an explanation. Capability coverage, contextual association, and a recorded method do not establish performance, causation, or effectiveness.
 - **Provisional session scenarios.** Explicitly added Builder snapshots and validated JSON uploads stay in browser memory through navigation. Reloading or closing the app clears them. Each entry is an independent snapshot, so later Builder edits preserve previously added content. Every selected entry is revalidated and staged in the query transaction, which is rolled back. Duplicate scenario IDs retain their canonical identities and receive separate source and graph identifiers. CQ10 determines distinctness by use-case identifiers without comparing scenario content. Copies retaining the same use-case identifier cannot satisfy its distinctness condition. Different identifiers may represent identical scientific content.
 - **Generated goal and influence links.** The canonical RDF generator assigns `towardsGoal` links to executions and adds `hasInfluenceOn` when a scenario contains a context. CQ6 and CQ9 expose these application representation conventions. Independent scientific evidence is required to establish that a method achieves a goal or that a context influences a team.
@@ -85,14 +85,25 @@ In **Find concepts**, search the experimental references for **Knowledge Graph Q
 
 To check JSON uploads, select `examples/s2.json` and `examples/s5.json` together. Select both entries alongside any Builder-added snapshots and query them with the shared references. Try CQ6 with **Knowledge Graph Query Method**, CQ7 with **Diagnosis Accuracy Metric**, and CQ9/CQ10 with **Privacy Constraint**. Select CQ3 to inspect its pending status. Invalid or incomplete files show per-file validation errors.
 
-For local AI interpretation, create a private `.env.nebula` in the repository root with your Nebula key. Start Uvicorn as shown above. The backend reads the file automatically when you request interpretation. The model setting is optional and defaults to `FAST.gpt-oss:120b`.
+For local AI interpretation, the backend selects one provider with `HI_LLM_PROVIDER`. Leave it unset or set it to `nebula` to use VU Nebula. Create a private `.env.nebula` in the repository root and start Uvicorn as shown above. The backend reads the file automatically when you request interpretation. The model defaults to `FAST.gpt-oss:120b`.
 
 ```dotenv
 NEBULA_API_KEY=<your-nebula-api-key>
 NEBULA_MODEL=FAST.gpt-oss:120b
 ```
 
-Explicit process environment values take precedence. The local file is ignored by Git and excluded from Docker builds. The Structured Editor and technical validation remain available without a Nebula key.
+Explicit Nebula process environment values take precedence. The local file is ignored by Git and excluded from Docker builds. The Structured Editor and technical validation work without provider credentials.
+
+For local OpenAI experiments, use synthetic scenarios only. Set both OpenAI variables in the backend terminal and launch Uvicorn from that terminal. Use a text model that supports Chat Completions and the `developer` message role.
+
+```powershell
+$env:HI_LLM_PROVIDER = 'openai'
+$env:OPENAI_MODEL = 'gpt-5.4-mini'
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'OpenAI API key' -AsSecureString)).Password
+.\.venv\Scripts\python -m uvicorn hi_scenario.api:app --reload --host 127.0.0.1 --port 8000
+```
+
+The backend reads the OpenAI key and model from its process environment. Keep the key out of frontend settings and deployment files. The backend makes one request to the selected provider. To switch back, restart the backend with `HI_LLM_PROVIDER=nebula` or with the selector unset.
 
 Run the ordinary checks from the repository root:
 
@@ -105,13 +116,25 @@ npm run build
 npm run test:integration
 ```
 
-The Python suite includes S1–S7 semantic regression tests. Standard tests use simulated provider responses and run without a Nebula key. Frontend integration tests start their own backend. The GraphDB workflow skips when the local database is unreachable. To evaluate the live interpreter with the backend key configured, run the opt-in checks for complete, incomplete, and unsupported scenarios:
+The Python suite includes S1–S7 semantic regression tests. Standard tests use simulated provider responses and run without credentials. Frontend integration tests start their own backend. The GraphDB workflow skips when the local database is unreachable. With Nebula selected, run the opt-in checks for complete, incomplete, and unsupported scenarios.
 
 ```powershell
 $env:HI_NEBULA_LIVE = '1'
 .\.venv\Scripts\python -m pytest tests/test_nebula_live.py -q -s
 Remove-Item Env:HI_NEBULA_LIVE
 ```
+
+Use these commands from the repository root to measure the current prompt with the GPT-OSS tokenizer and opt in to live length probes.
+
+```powershell
+.\.venv\Scripts\python -m pip install tiktoken==0.12.0
+.\.venv\Scripts\python -m hi_scenario.nebula_diagnostics
+.\.venv\Scripts\python -m hi_scenario.nebula_diagnostics --live
+```
+
+The measurement reads the tokenizer vocabulary from cache or downloads it on first use. `--live` requires Nebula to be selected and uses its backend credential to send synthetic descriptions to its interpretation endpoint. It checks exact name recovery near the start, middle, and end of the user message for a short request, a 20,000-character request, and requests of 12,000, 16,000, 24,000, and 30,000 content tokens. Use `--live --targets` for just the first two controls or supply custom token targets up to 30,000. `--seed` reproduces the synthetic text. Local counts exclude provider chat framing. Confirm server-side token handling with Nebula support when needed.
+
+Each JSON line reports sizes, positions, retrieval flags, or allowlisted inference metadata. The CLI emits no request or response text, reasoning text, or credentials. Evaluation code can opt in to the same metadata with an `observe` callback. `request_interpretation` returns the decoded output, provider, requested model, and any reported model in an `InferenceResult`.
 
 For isolated live importer verification, from the repository root:
 
@@ -177,7 +200,7 @@ Preview and save accept the canonical JSON model illustrated by S1. Interpretati
 
 | Endpoint | Result |
 | --- | --- |
-| `POST /scenarios/interpret` | Requests a proposal from Nebula and returns an editable candidate and findings. |
+| `POST /scenarios/interpret` | Requests a proposal from the configured provider and returns an editable candidate, findings, and model provenance. |
 | `POST /scenarios/preview` | Validates and returns RDF, triple count, and SHACL report; stores nothing. |
 | `POST /scenarios` | Validates and saves a new named graph; returns `201` with repository, graph, and Workbench location. Existing IDs return `409`. |
 | `GET /scenarios/{scenario_id}/team` | Runs CQ1 over the saved graph and reference graphs; returns member IRIs, names, types, and roles. Missing IDs return `404`. |
