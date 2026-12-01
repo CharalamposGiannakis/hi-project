@@ -117,11 +117,14 @@ def evaluate_capture(case: EvaluationCase, capture: Capture) -> dict:
         "scores": score_stage(scenario, diagnostics, case.reference) if readable else None,
     }
     metadata = capture.metadata
+    reported_model = metadata.get("reported_model")
     try:
         recovered = assemble_interpretation(
             capture.output, metadata.get("requested_model") or "unknown",
             metadata.get("prompt_version") or "unknown",
             prompt_sha256=metadata.get("prompt_sha256") or "unknown",
+            provider="openai" if metadata.get("provider") == "openai" else "nebula",
+            reported_model=reported_model if isinstance(reported_model, str) else None,
         )
     except Exception as exc:
         return {**result, "status": "recovery_error", "recovery_error_type": type(exc).__name__}
@@ -145,7 +148,7 @@ def _capture_live(case: EvaluationCase, attempt: int) -> Capture:
         "case_description_sha256": case.description_sha256, "attempt": attempt, "metadata": metadata,
     }
     try:
-        inference = nebula.request_inference(case.description, observe=metadata.update)
+        inference = nebula.request_interpretation(case.description, observe=metadata.update)
     except nebula.NebulaError as exc:
         metadata.setdefault("provider", exc.provider)
         return Capture(**fields, kind="inference_failure", failure_reason=exc.reason, failure_status=exc.status_code)

@@ -99,6 +99,12 @@ describe('requestInterpretation', () => {
     expect(result.kind).toBe('unexpected');
   });
 
+  it.each([{ provider: 'unknown' }, { reported_model: '' }, { reported_model: 123 }])('rejects malformed model provenance (%j)', async (provenance) => {
+    const interpretation = { ...output.interpretation, ...provenance };
+    const result = await requestInterpretation({ goal: 'Goal' }, { fetch: reply(200, { ...output, interpretation }) });
+    expect(result.kind).toBe('unexpected');
+  });
+
   it.each([undefined, 'A'.repeat(64), 'a'.repeat(63), `${'a'.repeat(63)}\n`])('rejects a missing or malformed prompt hash (%j)', async (prompt_sha256) => {
     const interpretation = { ...output.interpretation, prompt_sha256 };
     const result = await requestInterpretation({ goal: 'Goal' }, { fetch: reply(200, { ...output, interpretation }) });

@@ -1,4 +1,4 @@
-"""Request draft interpretations for downstream validation."""
+"""Request draft interpretations from Nebula or OpenAI for downstream validation."""
 
 import json
 import os
@@ -233,7 +233,7 @@ def _reject_non_json_constant(constant: str) -> NoReturn:
     raise ValueError(f"Invalid JSON constant: {constant}")
 
 
-def _payload(model: str, description: dict[str, str], *, provider: Provider) -> dict:
+def _payload(model: str, description: dict[str, str], *, provider: Provider = "nebula") -> dict:
     # OpenAI reasoning models can reject explicit sampling parameters.
     options = {"temperature": 0} if provider == "nebula" else {"store": False}
     instruction_role = "system" if provider == "nebula" else "developer"
@@ -303,7 +303,7 @@ def _post_chat(
         metadata = {
             "provider": provider,
             "requested_model": _identifier(payload["model"], _MODEL_ID, api_key),
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": PROMPT_VERSION if system["content"] == _system_prompt() else None,
             "prompt_sha256": sha256(system_bytes).hexdigest(),
             "system_utf8_bytes": len(system_bytes),
             "user_utf8_bytes": len(user["content"].encode("utf-8")),
@@ -327,17 +327,27 @@ def _post_chat(
     return response
 
 
-def _request_inference(
-    description: dict[str, str], api_key: str, model: str, *, provider: Provider,
-    observe: Callable[[dict], None] | None = None,
+def request_interpretation(
+    description: dict[str, str], *, observe: Callable[[dict], None] | None = None,
 ) -> InferenceResult:
+    """Return decoded JSON with model provenance and optionally observe content-free metadata."""
+    provider = _selected_provider()
     if provider == "nebula":
         endpoint, label = ENDPOINT, "Nebula"
+        api_key, model = _settings()
         if not api_key:
             raise NebulaError(503, "AI interpretation is unavailable until Nebula is configured on the backend.",
                               provider=provider)
+        if api_key in model:
+            raise NebulaError(503, "Check the Nebula model configuration on the backend.", provider=provider)
     else:
         endpoint, label = OPENAI_ENDPOINT, "OpenAI"
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        model = os.environ.get("OPENAI_MODEL", "").strip()
+        if (not api_key or not api_key.isascii() or not api_key.isprintable()
+                or _identifier(model, _MODEL_ID, api_key) is None or model.startswith("sk-")):
+            raise NebulaError(503, "Set OPENAI_API_KEY and a valid OPENAI_MODEL on the backend to use OpenAI.",
+                              provider=provider)
 
     try:
         response = _post_chat(api_key, _payload(model, description, provider=provider),
@@ -374,29 +384,3 @@ def _request_inference(
     except (ValueError, KeyError, IndexError, TypeError, RecursionError):
         raise NebulaError(502, f"{label} returned an unreadable interpretation. Try again.",
                           reason="unreadable_response", provider=provider) from None
-
-
-def request_interpretation(description: dict[str, str]) -> tuple[str, object]:
-    """Return the Nebula model identifier and its decoded, unvalidated JSON value."""
-    api_key, model = _settings()
-    result = _request_inference(description, api_key, model, provider="nebula")
-    return result.model, result.output
-
-
-def request_inference(
-    description: dict[str, str], *, observe: Callable[[dict], None] | None = None,
-) -> InferenceResult:
-    """Use the evaluation provider selector and optionally observe content-free metadata."""
-    provider = _selected_provider()
-    if provider == "nebula":
-        api_key, model = _settings()
-        if api_key and api_key in model:
-            raise NebulaError(503, "Check the Nebula model configuration on the backend.", provider=provider)
-    else:
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        model = os.environ.get("OPENAI_MODEL", "").strip()
-        if (not api_key or not api_key.isascii() or not api_key.isprintable()
-                or _identifier(model, _MODEL_ID, api_key) is None or model.startswith("sk-")):
-            raise NebulaError(503, "Set OPENAI_API_KEY and a valid OPENAI_MODEL on the backend to use OpenAI.",
-                              provider=provider)
-    return _request_inference(description, api_key, model, provider=provider, observe=observe)

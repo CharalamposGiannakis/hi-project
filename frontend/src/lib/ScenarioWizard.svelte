@@ -108,7 +108,7 @@
 
   <div class="conversion">
     <button type="button" class="primary" onclick={onInterpret} disabled={!writtenFields.length || interpreting}>Convert to JSON using AI</button>
-    <p class="hint">Converting sends all description text and notes to VU Nebula. Review the generated candidate before using it.</p>
+    <p class="hint">Converting sends all description text and notes to the configured AI provider, VU Nebula by default. Review the generated candidate before using it.</p>
     {#if interpreting}<p class="status" role="status">Interpreting description…</p>{/if}
   </div>
 </section>

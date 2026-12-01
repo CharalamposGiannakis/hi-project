@@ -633,6 +633,9 @@ describe('AI interpretation', () => {
     const diagnostics = /** @type {typeof modelFindings.diagnostics} */ ([
       { kind: 'missing_information', path: 'agents.1.kind', message: 'The description did not specify the guide kind.' },
     ]);
+    const findings = /** @type {typeof modelFindings} */ ({
+      ...modelFindings, status: 'incomplete', provider: 'openai', reported_model: 'test-model-snapshot', diagnostics,
+    });
     render();
     enter(descriptionInput(), sourceDescription.use_case);
     click('Write full description');
@@ -648,11 +651,11 @@ describe('AI interpretation', () => {
     expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/scenarios/interpret'), expect.objectContaining({
       method: 'POST', body: JSON.stringify({ description: sourceDescription }),
     }));
-    respond(interpretationReply(generated, { ...modelFindings, status: 'incomplete', diagnostics }));
+    respond(interpretationReply(generated, findings));
     await until(() => expect(document.getElementById('structured-panel')?.hasAttribute('hidden')).toBe(false));
     expect(validationStatus()).toBe('Not validated');
     expect(draft().interpretation).toEqual({
-      ...modelFindings, status: 'incomplete', diagnostics, source_description: sourceDescription, generated_scenario: generated,
+      ...findings, source_description: sourceDescription, generated_scenario: generated,
     });
     expect(candidate().agents[1].kind).toBe('');
     const interfaceText = textOutsideJson();

@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from .model import Scenario
+from .nebula import Provider
 from .rdf import HINT
 from .vocabulary import CATEGORIES, concepts
 
@@ -48,7 +49,9 @@ class Diagnostic(BaseModel):
 
 class InterpretationFindings(BaseModel):
     status: Literal["complete", "incomplete"]
-    model: str
+    provider: Provider
+    model: str = Field(description="Model identifier requested from the selected provider.")
+    reported_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
     prompt_version: str
     prompt_sha256: str
     diagnostics: list[Diagnostic]
@@ -292,7 +295,10 @@ class _DraftRecovery:
                         record[field] = resolved if isinstance(value, list) else resolved[0]
 
 
-def assemble_interpretation(raw: Any, model: str, prompt_version: str, *, prompt_sha256: str) -> InterpretationResult:
+def assemble_interpretation(
+    raw: Any, model: str, prompt_version: str, *, prompt_sha256: str,
+    provider: Provider = "nebula", reported_model: str | None = None,
+) -> InterpretationResult:
     diagnostics: list[Diagnostic] = []
     recovery = _DraftRecovery(diagnostics)
     envelope = raw if isinstance(raw, dict) else {}
@@ -336,5 +342,6 @@ def assemble_interpretation(raw: Any, model: str, prompt_version: str, *, prompt
     unique = {(note.kind, note.path, note.message): note for note in diagnostics}
     return InterpretationResult(scenario=scenario, interpretation=InterpretationFindings(
         status="complete" if scenario is not None and not unique else "incomplete",
-        model=model, prompt_version=prompt_version, prompt_sha256=prompt_sha256, diagnostics=list(unique.values()),
+        provider=provider, model=model, reported_model=reported_model,
+        prompt_version=prompt_version, prompt_sha256=prompt_sha256, diagnostics=list(unique.values()),
     ))

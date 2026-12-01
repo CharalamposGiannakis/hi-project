@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from hi_scenario import evaluation, nebula
@@ -34,7 +35,7 @@ def _no_provider(monkeypatch):
     def contacted(*args, **kwargs):
         pytest.fail("Offline replay contacted the provider")
 
-    monkeypatch.setattr(nebula, "request_inference", contacted)
+    monkeypatch.setattr(nebula, "request_interpretation", contacted)
 
 
 def test_bundled_offline_workflow_and_replay_saved_capture(tmp_path, monkeypatch, capsys):
@@ -76,15 +77,32 @@ def test_live_is_explicit_and_retains_failures_for_offline_replay(tmp_path, monk
     other_case = _write(tmp_path / "other.json", {**case, "id": "other"})
     requests = []
     raw = {"scenario": None, "diagnostics": []}
+    monkeypatch.setenv("HI_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-evaluation-key")
+    monkeypatch.setenv("OPENAI_MODEL", "requested-model")
 
-    def fake_inference(description, *, observe):
-        requests.append(description)
-        observe({"provider": "nebula", "elapsed_ms": 8, "usage": {"total_tokens": 23}})
-        if len(requests) == 2:
-            raise nebula.NebulaError(502, "Provider could not decode", reason="unreadable_response", provider="nebula")
-        return nebula.InferenceResult("nebula", "requested", raw, "reported")
+    def respond(request):
+        assert str(request.url) == nebula.OPENAI_ENDPOINT
+        payload = json.loads(request.content)
+        requests.append(json.loads(payload["messages"][1]["content"]))
+        content = json.dumps(raw) if len(requests) == 1 else "Malformed answer"
+        return httpx.Response(200, json={
+            "model": "reported-model",
+            "usage": {"total_tokens": 23},
+            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        })
 
-    monkeypatch.setattr(nebula, "request_inference", fake_inference)
+    client = httpx.Client
+    monkeypatch.setattr(nebula.httpx, "Client", lambda **options: client(transport=httpx.MockTransport(respond), **options))
+    assemble = evaluation.assemble_interpretation
+    findings = []
+
+    def observe_recovery(*args, **kwargs):
+        result = assemble(*args, **kwargs)
+        findings.append(result.interpretation)
+        return result
+
+    monkeypatch.setattr(evaluation, "assemble_interpretation", observe_recovery)
     output = tmp_path / "live"
     assert evaluation.main([
         "live", "--case", str(FIXTURES / "maria-atlas.case.json"), "--case", str(other_case),
@@ -94,19 +112,36 @@ def test_live_is_explicit_and_retains_failures_for_offline_replay(tmp_path, monk
     report = _read(output / "results.json")
     assert report["configuration"] == {"mode": "live", "case_ids": ["other"], "repetitions": 2}
     success, failure = report["attempts"]
-    assert success["inference_metadata"] == {
-        "prompt_version": "1a.2-v9", "prompt_sha256": nebula.system_prompt_sha256(),
-        "provider": "nebula", "elapsed_ms": 8, "usage": {"total_tokens": 23},
-        "requested_model": "requested", "reported_model": "reported",
-    }
-    assert _read(output / success["capture"])["output"] == raw
+    metadata = success["inference_metadata"]
+    assert metadata["prompt_version"] == "1a.2-v9"
+    assert metadata["prompt_sha256"] == nebula.system_prompt_sha256()
+    assert metadata["elapsed_ms"] >= 0
+    assert metadata["usage"] == {"total_tokens": 23}
+    assert metadata["request_options"] == {"instruction_role": "developer", "store": False}
+    assert (metadata["provider"], metadata["requested_model"], metadata["reported_model"]) == (
+        "openai", "requested-model", "reported-model",
+    )
+    saved_capture = output / success["capture"]
+    assert _read(saved_capture)["output"] == raw
     assert failure["status"] == "inference_failure"
     assert failure["failure"] == {"reason": "unreadable_response", "status": 502}
     assert failure["stages"] == {}
+    assert failure["inference_metadata"]["provider"] == "openai"
+    assert failure["inference_metadata"]["http_status"] == 200
     failure_capture = output / failure["capture"]
     assert "output" not in _read(failure_capture)
 
     _no_provider(monkeypatch)
+    replay = tmp_path / "successful-replay"
+    assert evaluation.main([
+        "replay", "--case", str(other_case), "--capture", str(saved_capture), "--output-dir", str(replay),
+    ]) == 0
+    assert _only_attempt(replay)["inference_metadata"] == metadata
+    assert [(item.provider, item.model, item.reported_model) for item in findings] == [
+        ("openai", "requested-model", "reported-model"),
+        ("openai", "requested-model", "reported-model"),
+    ]
+
     replay = tmp_path / "failed-replay"
     assert evaluation.main([
         "replay", "--case", str(other_case), "--capture", str(failure_capture), "--output-dir", str(replay),

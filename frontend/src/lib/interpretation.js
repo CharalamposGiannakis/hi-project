@@ -24,7 +24,9 @@ export const descriptionFields = /** @type {const} */ ([
  * @typedef {'complete' | 'incomplete'} ModelStatus
  * @typedef {'not_interpreted' | 'simulated_complete' | 'simulated_incomplete' | 'unsupported'} LegacyStatus
  * @typedef {{ kind?: DiagnosticKind, message: string, path?: string }} InterpretationDiagnostic
- * @typedef {{ status: ModelStatus, model: string, prompt_version: string, prompt_sha256?: string, diagnostics: InterpretationDiagnostic[] }} ModelInterpretation
+ * @typedef {'nebula' | 'openai'} ModelProvider
+ * @typedef {{ status: ModelStatus, provider?: ModelProvider, model: string, reported_model?: string,
+ *   prompt_version: string, prompt_sha256?: string, diagnostics: InterpretationDiagnostic[] }} ModelInterpretation
  * @typedef {(ModelInterpretation & { source_description: Answers, generated_scenario: Record<string, unknown> | null })
  *   | { status: LegacyStatus, diagnostics: InterpretationDiagnostic[], source_description?: never, generated_scenario?: never }} InterpretationRecord
  * @typedef {InterpretationRecord & { source_changed?: true, scenario_changed?: true }} Interpretation
@@ -78,7 +80,9 @@ function isPromptHash(value) {
 /** @param {unknown} value @returns {value is ModelInterpretation} */
 function isModelInterpretation(value) {
   return isRecord(value) && (value.status === 'complete' || value.status === 'incomplete')
+    && (!Object.hasOwn(value, 'provider') || value.provider === 'nebula' || value.provider === 'openai')
     && typeof value.model === 'string' && value.model.length > 0
+    && (!Object.hasOwn(value, 'reported_model') || (typeof value.reported_model === 'string' && value.reported_model.trim().length > 0))
     && typeof value.prompt_version === 'string' && value.prompt_version.length > 0
     && (!Object.hasOwn(value, 'prompt_sha256') || isPromptHash(value.prompt_sha256))
     && Array.isArray(value.diagnostics) && value.diagnostics.every((diagnostic) => isDiagnostic(diagnostic) && diagnostic.kind !== undefined);
@@ -119,9 +123,16 @@ export function readInterpretationDocument(value) {
         || (generated === null && interpretation.status === 'complete')) {
       throw new Error('The interpretation must include the sent description and generated scenario.');
     }
-    const { status, model, prompt_version, prompt_sha256, diagnostics } = interpretation;
-    record = { status, model, prompt_version, ...(prompt_sha256 === undefined ? {} : { prompt_sha256 }),
-      diagnostics, source_description: sentDescription, generated_scenario: generated };
+    const { status, provider, model, reported_model, prompt_version, prompt_sha256, diagnostics } = interpretation;
+    record = {
+      status,
+      ...(provider === undefined ? {} : { provider }),
+      model,
+      ...(reported_model === undefined ? {} : { reported_model }),
+      prompt_version,
+      ...(prompt_sha256 === undefined ? {} : { prompt_sha256 }),
+      diagnostics, source_description: sentDescription, generated_scenario: generated,
+    };
   } else if (isLegacyStatus(status) && Array.isArray(diagnostics) && diagnostics.every(isDiagnostic)) {
     record = { status, diagnostics };
   } else {
