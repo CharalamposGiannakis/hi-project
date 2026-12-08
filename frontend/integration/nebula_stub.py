@@ -16,7 +16,7 @@ REAL_CLIENT = httpx.Client
 
 def _completion(request: httpx.Request) -> httpx.Response:
     assert request.method == "POST"
-    assert str(request.url) == "https://nebula.cs.vu.nl/api/chat/completions"
+    assert str(request.url) == "https://try.nebula.cs.vu.nl/api/chat/completions"
     assert request.headers["Authorization"] == "Bearer integration-test-key"
     payload = json.loads(request.content)
     assert payload["model"] == "integration-test-model"

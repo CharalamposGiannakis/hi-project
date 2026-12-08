@@ -60,7 +60,7 @@ def test_request_includes_exact_answers_canonical_schema_and_all_hint_concepts(s
     assert nebula.request_interpretation(DESCRIPTION) == nebula.InferenceResult("nebula", "FAST.gpt-oss:120b", result)
     (request,) = requests
     assert request.method == "POST"
-    assert str(request.url) == "https://nebula.cs.vu.nl/api/chat/completions"
+    assert str(request.url) == "https://try.nebula.cs.vu.nl/api/chat/completions"
     assert request.headers["Authorization"] == f"Bearer {KEY}"
     payload = json.loads(request.content)
     assert payload["model"] == "FAST.gpt-oss:120b"
