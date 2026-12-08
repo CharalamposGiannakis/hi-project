@@ -17,7 +17,7 @@ from .model import Scenario
 from .vocabulary import CATEGORIES, concepts
 
 
-ENDPOINT = "https://nebula.cs.vu.nl/api/chat/completions"
+ENDPOINT = "https://try.nebula.cs.vu.nl/api/chat/completions"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 DEFAULT_MODEL = "FAST.gpt-oss:120b"
 PROMPT_VERSION = "1a.2-v9"
