@@ -1,0 +1,18 @@
+# Versions of a scenario, oldest first. Optional parameter: $scenario (IRI).
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?version ?number ?kind ?generated_at ?description ?previous ?graph
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?scenario dcat:hasVersion ?version .
+        ?version dcat:version ?number ; prov:generatedAtTime ?generated_at ; a ?kind .
+        VALUES ?kind { app:DraftVersion app:RdfBackedVersion }
+        OPTIONAL { ?version dcterms:description ?description }
+        OPTIONAL { ?version dcat:previousVersion ?previous }
+        OPTIONAL { ?version app:scenarioGraph ?graph }
+    }
+}
+ORDER BY ?scenario xsd:integer(?number)

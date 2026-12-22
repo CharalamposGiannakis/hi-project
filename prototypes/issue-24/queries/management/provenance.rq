@@ -1,0 +1,23 @@
+# Recorded activities (revisions and scientific reviews), oldest first.
+# Optional parameters: $scenario, $version (IRIs).
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?version ?activity ?kind ?decision ?used ?agent ?agent_name ?time
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?scenario dcat:hasVersion ?version .
+        {
+            ?version prov:wasGeneratedBy ?activity ; prov:generatedAtTime ?time .
+            BIND("revision" AS ?kind)
+        } UNION {
+            ?activity app:reviewedVersion ?version ; app:decision ?decision ; prov:endedAtTime ?time .
+            BIND("review" AS ?kind)
+        }
+        ?activity a prov:Activity ; prov:wasAssociatedWith ?agent .
+        OPTIONAL { ?activity prov:used ?used }
+        OPTIONAL { ?agent dcterms:title ?agent_name }
+    }
+}
+ORDER BY ?scenario ?time ?activity

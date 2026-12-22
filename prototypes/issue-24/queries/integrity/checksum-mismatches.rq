@@ -1,0 +1,12 @@
+# Snapshots whose JSON no longer matches the recorded SHA-256 (expected: no rows).
+# GraphDB computes the hash over the UTF-8 bytes of the stored string.
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX spdx: <http://spdx.org/rdf/terms#>
+SELECT ?version ?recorded (SHA256(?json) AS ?actual) WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?version dcat:distribution ?snapshot .
+        ?snapshot prov:value ?json ; spdx:checksum/spdx:checksumValue ?recorded .
+    }
+    FILTER(SHA256(?json) != LCASE(STR(?recorded)))
+}

@@ -1,0 +1,15 @@
+# The approved corpus: versions with an active approval and their named graph.
+# Optional parameter: $scenario (IRI). Without it, returns the whole corpus.
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?version ?number ?graph ?approval ?reviewer ?approved_on
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?scenario app:currentApproval ?approval ; dcat:hasVersion ?version .
+        ?approval app:decision "approved" ; app:reviewedVersion ?version ;
+            prov:wasAssociatedWith ?reviewer ; prov:endedAtTime ?approved_on .
+        ?version a app:RdfBackedVersion ; dcat:version ?number ; app:scenarioGraph ?graph .
+    }
+}
+ORDER BY ?scenario

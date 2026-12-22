@@ -1,0 +1,16 @@
+# Stored JSON, checksum and kind of a version. Optional parameters: $scenario, $version (IRIs).
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX spdx: <http://spdx.org/rdf/terms#>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?version ?kind ?json ?checksum ?graph
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?scenario dcat:hasVersion ?version .
+        ?version a ?kind ; dcat:distribution ?snapshot .
+        VALUES ?kind { app:DraftVersion app:RdfBackedVersion }
+        ?snapshot prov:value ?json ; spdx:checksum/spdx:checksumValue ?checksum .
+        OPTIONAL { ?version app:scenarioGraph ?graph }
+    }
+}
+ORDER BY ?scenario ?version

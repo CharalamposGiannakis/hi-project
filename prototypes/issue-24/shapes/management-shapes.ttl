@@ -1,0 +1,145 @@
+# Issue 24 proof of concept: shapes for the management metadata graph only.
+# Separate from ontology/hi-shacl.ttl, which validates scenario content.
+# SHACL sees just the metadata graph. Whether a referenced named graph exists in
+# GraphDB is checked by queries/integrity/*.rq.
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix dcat: <http://www.w3.org/ns/dcat#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix spdx: <http://spdx.org/rdf/terms#> .
+@prefix app: <urn:hi-app:workflow:> .
+@prefix shape: <urn:hi-app:shape:management:> .
+
+# Scenario and version are both dcat:Dataset, so versions are targeted by the
+# properties that only versions carry. This also catches orphaned versions.
+shape:Version a sh:NodeShape ;
+    sh:targetObjectsOf dcat:hasVersion ;
+    sh:targetSubjectsOf dcat:version , app:scenarioGraph ;
+    sh:targetClass app:DraftVersion , app:RdfBackedVersion ;
+    sh:property shape:Version-scenario , shape:Version-identifier , shape:Version-number ,
+        shape:Version-kind , shape:Version-generated , shape:Version-snapshot .
+
+shape:Version-scenario sh:path [ sh:inversePath dcat:hasVersion ] ;
+    sh:minCount 1 ; sh:maxCount 1 ;
+    sh:message "A version must belong to exactly one scenario." .
+shape:Version-identifier sh:path dcterms:identifier ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+    sh:message "A version must have exactly one identifier." .
+shape:Version-number sh:path dcat:version ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^[1-9][0-9]*$" ;
+    sh:message "A version must have exactly one positive version number." .
+shape:Version-kind sh:path rdf:type ;
+    sh:qualifiedValueShape [ sh:in ( app:DraftVersion app:RdfBackedVersion ) ] ;
+    sh:qualifiedMinCount 1 ; sh:qualifiedMaxCount 1 ;
+    sh:message "A version must be either a draft or RDF-backed." .
+shape:Version-generated sh:path prov:generatedAtTime ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+    sh:message "A version must record when it was generated." .
+shape:Version-snapshot sh:path dcat:distribution ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:class dcat:Distribution ;
+    sh:message "A version must have exactly one JSON snapshot." .
+
+# The declared kind makes a lost graph reference detectable.
+shape:RdfBackedVersion a sh:NodeShape ;
+    sh:targetClass app:RdfBackedVersion ;
+    sh:property shape:RdfBackedVersion-graph .
+shape:RdfBackedVersion-graph sh:path app:scenarioGraph ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:message "An RDF-backed version must reference one named graph IRI." .
+shape:DraftVersion a sh:NodeShape ;
+    sh:targetClass app:DraftVersion ;
+    sh:property shape:DraftVersion-graph .
+shape:DraftVersion-graph sh:path app:scenarioGraph ;
+    sh:maxCount 0 ;
+    sh:message "A draft version must not reference a scenario graph." .
+
+# Whether the checksum matches the JSON is checked by queries/integrity/checksum-mismatches.rq.
+shape:Snapshot a sh:NodeShape ;
+    sh:targetObjectsOf dcat:distribution ;
+    sh:property shape:Snapshot-json , shape:Snapshot-type , shape:Snapshot-algorithm , shape:Snapshot-checksum .
+shape:Snapshot-json sh:path prov:value ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+    sh:message "A snapshot must hold exactly one JSON text." .
+shape:Snapshot-type sh:path dcat:mediaType ;
+    sh:hasValue <https://www.iana.org/assignments/media-types/application/json> ; sh:maxCount 1 ;
+    sh:message "A snapshot must have the JSON media type." .
+shape:Snapshot-algorithm sh:path ( spdx:checksum spdx:algorithm ) ;
+    sh:hasValue spdx:checksumAlgorithm_sha256 ; sh:maxCount 1 ;
+    sh:message "A snapshot checksum must use SHA-256." .
+shape:Snapshot-checksum sh:path ( spdx:checksum spdx:checksumValue ) ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:hexBinary ; sh:pattern "^[0-9a-f]{64}$" ;
+    sh:message "A snapshot must have exactly one SHA-256 checksum." .
+
+shape:ScenarioGraph a sh:NodeShape ;
+    sh:targetObjectsOf app:scenarioGraph ;
+    sh:property shape:ScenarioGraph-distinct .
+shape:ScenarioGraph-distinct sh:path [ sh:inversePath app:scenarioGraph ] ;
+    sh:maxCount 1 ;
+    sh:message "A named graph must not be shared by several versions." .
+
+shape:CurrentVersion a sh:NodeShape ;
+    sh:targetSubjectsOf dcat:hasVersion , dcat:hasCurrentVersion ;
+    sh:property shape:CurrentVersion-one ;
+    sh:sparql shape:CurrentVersion-scenario .
+shape:CurrentVersion-one sh:path dcat:hasCurrentVersion ;
+    sh:minCount 1 ; sh:maxCount 1 ;
+    sh:message "A scenario must have exactly one current version." .
+shape:CurrentVersion-scenario a sh:SPARQLConstraint ;
+    sh:message "The current version must be a version of the same scenario." ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this <http://www.w3.org/ns/dcat#hasCurrentVersion> ?value .
+            FILTER NOT EXISTS { $this <http://www.w3.org/ns/dcat#hasVersion> ?value }
+        }""" .
+
+shape:Review a sh:NodeShape ;
+    sh:targetSubjectsOf app:decision , app:reviewedVersion ;
+    sh:targetObjectsOf app:currentApproval ;
+    sh:class prov:Activity ;
+    sh:property shape:Review-decision , shape:Review-version , shape:Review-version-exists , shape:Review-agent , shape:Review-ended ;
+    sh:sparql shape:Review-approves-rdf .
+shape:Review-decision sh:path app:decision ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "approved" "rejected" "revoked" ) ;
+    sh:message "A scientific review must record one supported decision." .
+shape:Review-version sh:path app:reviewedVersion ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:message "A scientific review must reference exactly one version." .
+shape:Review-version-exists sh:path ( app:reviewedVersion [ sh:inversePath dcat:hasVersion ] ) ;
+    sh:minCount 1 ;
+    sh:message "The reviewed version must exist in the management metadata." .
+shape:Review-agent sh:path prov:wasAssociatedWith ;
+    sh:minCount 1 ; sh:class prov:Agent ;
+    sh:message "A scientific review must be associated with an agent." .
+
+shape:Review-ended sh:path prov:endedAtTime ;
+    sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+    sh:message "A completed scientific review must record when it ended." .
+# Drafts can be reviewed and rejected, but never approved.
+shape:Review-approves-rdf a sh:SPARQLConstraint ;
+    sh:message "Only an RDF-backed version can be approved." ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this <urn:hi-app:workflow:decision> "approved" ; <urn:hi-app:workflow:reviewedVersion> ?value .
+            FILTER NOT EXISTS { ?value a <urn:hi-app:workflow:RdfBackedVersion> }
+        }""" .
+
+shape:ActiveApproval a sh:NodeShape ;
+    sh:targetSubjectsOf app:currentApproval ;
+    sh:property shape:ActiveApproval-one , shape:ActiveApproval-decision ;
+    sh:sparql shape:ActiveApproval-scenario .
+shape:ActiveApproval-one sh:path app:currentApproval ;
+    sh:maxCount 1 ;
+    sh:message "A scenario can have at most one active approval." .
+shape:ActiveApproval-decision sh:path ( app:currentApproval app:decision ) ;
+    sh:hasValue "approved" ;
+    sh:message "The active approval must be an approving decision." .
+shape:ActiveApproval-scenario a sh:SPARQLConstraint ;
+    sh:message "The active approval must reference a version of the same scenario." ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this <urn:hi-app:workflow:currentApproval> ?value .
+            ?value <urn:hi-app:workflow:reviewedVersion> ?version .
+            FILTER NOT EXISTS { $this <http://www.w3.org/ns/dcat#hasVersion> ?version }
+        }""" .

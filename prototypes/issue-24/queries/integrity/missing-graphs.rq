@@ -1,0 +1,6 @@
+# Versions whose named graph is absent or empty (expected: no rows).
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?version ?graph WHERE {
+    GRAPH <urn:hi-app:graph:metadata> { ?version app:scenarioGraph ?graph }
+    FILTER NOT EXISTS { GRAPH ?graph { ?s ?p ?o } }
+}
