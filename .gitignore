@@ -4,3 +4,6 @@ __pycache__/
 .env
 .env.*
 .local/
+prototypes/issue-24/results/
+prototypes/issue-24/versions/
+prototypes/issue-24/queries/explorer/

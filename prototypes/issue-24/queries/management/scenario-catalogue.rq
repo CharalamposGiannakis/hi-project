@@ -1,0 +1,15 @@
+# Every managed scenario with its current and scientifically approved version.
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?identifier ?title ?current_version ?approved_version (COUNT(DISTINCT ?version) AS ?versions)
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?catalogue a dcat:Catalog ; dcat:dataset ?scenario .
+        ?scenario dcterms:identifier ?identifier ; dcterms:title ?title ;
+            dcat:hasVersion ?version ; dcat:hasCurrentVersion ?current_version .
+        OPTIONAL { ?scenario app:currentApproval/app:reviewedVersion ?approved_version }
+    }
+}
+GROUP BY ?scenario ?identifier ?title ?current_version ?approved_version
+ORDER BY ?identifier

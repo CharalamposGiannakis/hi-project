@@ -1,0 +1,7 @@
+# Scenario named graphs that no version references (expected: no rows).
+PREFIX app: <urn:hi-app:workflow:>
+SELECT DISTINCT ?graph WHERE {
+    GRAPH ?graph { ?s ?p ?o }
+    FILTER(STRSTARTS(STR(?graph), "urn:hi-app:graph:scenario:"))
+    FILTER NOT EXISTS { GRAPH <urn:hi-app:graph:metadata> { ?version app:scenarioGraph ?graph } }
+}

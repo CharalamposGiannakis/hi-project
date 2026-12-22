@@ -1,0 +1,12 @@
+# Current version and its named graph. Optional parameter: $scenario (IRI).
+PREFIX dcat: <http://www.w3.org/ns/dcat#>
+PREFIX app: <urn:hi-app:workflow:>
+SELECT ?scenario ?version ?number ?graph
+WHERE {
+    GRAPH <urn:hi-app:graph:metadata> {
+        ?scenario dcat:hasCurrentVersion ?version .
+        ?version dcat:version ?number .
+        OPTIONAL { ?version app:scenarioGraph ?graph }
+    }
+}
+ORDER BY ?scenario
