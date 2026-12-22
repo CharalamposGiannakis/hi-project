@@ -41,8 +41,8 @@ Three pillars share one canonical `Scenario` JSON model and one technical valida
   1. Metadata conforms to its SHACL shapes, which are separate from the scenario shapes.
   2. Referenced named graphs exist, and no scenario graph is unregistered.
   3. Checksums match the stored JSON.
-  4. The JSON of an RDF-backed version passes the canonical pipeline and yields the stored RDF.
-- **Reproducibility.** Each version also records the versions of the application, `Scenario` schema, HI ontology, HINT vocabulary, RDF mapping, and validation rules that produced it. A later change to any of them must not make an old version appear invalid.
+  4. The JSON of a new RDF-backed version passes the current canonical pipeline and yields the stored RDF.
+- **Historical validity.** Only new versions are validated against the current pipeline. Each version records its validation context: the result and the revisions of the application, `Scenario` schema, HI ontology, HINT vocabulary, RDF mapping, and validation rules used. Historical versions keep that context and their scientific approval. A pipeline change alone never invalidates them.
 
 Metadata lives in its own named graph and uses existing standards where they fit:
 
@@ -66,7 +66,9 @@ Verified with GraphDB 10.8.14 and synthetic data for [Issue 24](https://github.c
   - Pass the selected graphs as `named-graph-uri`. `VALUES` misses newly staged graphs, and an unscoped query also reads unapproved versions.
   - Compare parameters in an explicit `FILTER`. Binding a variable that first occurs in an `OPTIONAL` returned false rows.
 
-**Not yet verified:** recording the component versions, backend-only access control, reopening a stored version in the Builder, concurrent writers, and backup and restore of versions and metadata.
+The prototype rechecks every stored version against the current pipeline. Production must limit that check to new versions, as described under **Historical validity**.
+
+**Not yet verified:** recording the validation context and component revisions, synchronizing Saved Queries from Git, backend-only access control, reopening a stored version in the Builder, concurrent writers, and backup and restore of versions and metadata.
 
 ## Pillar 3 — Query & Exploration
 
@@ -82,6 +84,8 @@ The operator supplies the IDs of saved graphs with an explicit scientific approv
 
 **Planned.** The Explorer selects approved versions from the Pillar 2 metadata, replacing the configured list. It never uses the current version as a substitute, since that can be an unapproved draft.
 
+**Planned.** Git remains the source of truth for predefined queries. GraphDB Workbench Saved Queries will hold deployed copies for scientific inspection.
+
 **Later.** More competency questions, SPARQL exploration, and LLM explanations grounded in query results.
 
 ## Persistence
@@ -92,7 +96,7 @@ The operator supplies the IDs of saved graphs with an explicit scientific approv
 
 - **Workspace lifecycle and access.** Decide draft retention, researcher identification, and workspace permissions.
 - **Revision history.** Decide which intermediate revisions to retain and how to keep the review handoff simple.
-- **Component versions.** Only the HI ontology and the API declare a version today. Decide how to identify the `Scenario` schema, HINT, RDF mapping, and SHACL shapes, and how to check old versions after a change.
+- **Component versions.** Only the HI ontology and the API declare a version today. Decide how to identify the `Scenario` schema, HINT, RDF mapping, and SHACL shapes, and how to detect altered historical graphs without rebuilding them through a newer pipeline.
 - **Existing scenarios.** Decide how to migrate saved graphs that have no version or original JSON.
-- **Query definitions.** Decide whether GraphDB should hold copies of the competency queries. Git remains the source.
+- **Query synchronization.** Decide in [Issue 27](https://github.com/CharalamposGiannakis/hi-project/issues/56) how Saved Queries are deployed from Git and kept in step with it.
 - **Issue clustering.** Decide how to represent and group issues and whether LLM assistance is useful.
