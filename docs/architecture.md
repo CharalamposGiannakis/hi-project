@@ -19,7 +19,10 @@ Three pillars share one canonical `Scenario` JSON model and one technical valida
 
 **Planned.** Researchers choose when to submit a draft for scientific review. Submissions can include unresolved semantic issues.
 
-**Deferred · Phase 1B.** Natural-language edits to selected parts of an existing candidate, if researchers need them.
+#### Deferred
+
+- **Phase 1B.** Natural-language edits to selected parts of an existing candidate, if researchers need them.
+- **Evaluated · GO-KGC.** Independent experiments are documented in the [GO-KGC evaluation](go-kgc-evaluation.md). Nebula remains the current interpretation solution. Hybrid integration with GO-KGC and Wikidata remains future work.
 
 ## Pillar 2 — Scientific Knowledge Management
 
